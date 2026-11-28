@@ -7,6 +7,7 @@ import queue
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -40,7 +41,12 @@ done
 
 
 class KindleConnector:
-    """Manages connection to a Kindle Scribe and streams input events."""
+    """Own the transport, cancellation signal and worker lifetimes.
+
+    Lifecycle calls (connect/start_streaming/stop) belong to one controller
+    and must be serialized by that caller. Workers own their individual I/O
+    resources; they never publish handles or change the cancellation signal.
+    """
 
     def __init__(self, config: Config, on_pen: Callable | None = None,
                  on_control: Callable | None = None):
@@ -48,18 +54,78 @@ class KindleConnector:
         self.on_pen = on_pen
         self.on_control = on_control
         self._ssh: paramiko.SSHClient | None = None
-        self._running = False
+        self._cancel = threading.Event()
+        self._cancel.set()
         self._threads: list[threading.Thread] = []
         self.parser = EventParser(arch_bits=32)
         self._dispatch_queue: queue.Queue = queue.Queue()
-        # Monitor channels kept so stop() can close them and unblock recv()
-        self._rotation_channel = None
-        self._shortcut_channel = None
+        # Readiness is a notification, not a transfer of resource ownership.
+        self._ready = {name: threading.Event() for name in
+                       ("pen", "rotation", "shortcut")}
+
+    @property
+    def _running(self) -> bool:
+        return not self._cancel.is_set()
+
+    @_running.setter
+    def _running(self, value: bool) -> None:
+        if value:
+            self._cancel.clear()
+        else:
+            self._cancel.set()
+
+    @staticmethod
+    def _close_resource(resource) -> None:
+        try:
+            resource.close()
+        except Exception as exc:
+            log.warning("Resource close failed: %s", exc)
+
+    @contextmanager
+    def _worker_channel(self, command: str, name: str):
+        """Acquire/use/release a channel in the same worker, including startup.
+
+        The controller may close its parent transport to interrupt an opening
+        or blocked channel, but never owns or closes this child handle.
+        """
+        channel = None
+        ready = self._ready[name]
+        try:
+            if not self._running:
+                yield None
+                return
+            ssh = self._ssh
+            channel = ssh.get_transport().open_session(timeout=5)
+            if not self._running:
+                yield None
+                return
+            channel.settimeout(0.25)
+            channel.exec_command(command)
+            if not self._running:
+                yield None
+                return
+            ready.set()
+            yield channel
+        finally:
+            ready.clear()
+            if channel is not None:
+                self._close_resource(channel)
+
+    def _recv(self, resource, size: int) -> bytes:
+        """Poll cancellation between bounded reads; timeout is not EOF."""
+        while self._running:
+            try:
+                data = resource.recv(size)
+            except socket.timeout:
+                continue
+            return data if self._running else b""
+        return b""
 
     def connect(self) -> None:
         """Establish SSH connection to the Kindle."""
-        self._ssh = paramiko.SSHClient()
-        self._ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        if self._ssh is not None or self._threads:
+            raise RuntimeError("Stop the previous connection before connecting")
+        ssh = paramiko.SSHClient()
 
         connect_kwargs: dict = {
             "hostname": self.config.kindle.host,
@@ -80,7 +146,13 @@ class KindleConnector:
 
         log.info("Connecting to Kindle at %s:%d...", self.config.kindle.host,
                  self.config.kindle.port)
-        self._ssh.connect(**connect_kwargs)
+        try:
+            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            ssh.connect(**connect_kwargs)
+        except BaseException:
+            self._close_resource(ssh)
+            raise
+        self._ssh = ssh
 
         # Disable Nagle on the SSH transport socket to reduce latency for
         # small pen event packets.
@@ -175,6 +247,9 @@ class KindleConnector:
         if not self._ssh:
             raise RuntimeError("Not connected")
 
+        if self._threads or self._running:
+            raise RuntimeError("Stop the previous stream before starting")
+
         # Auto-detect devices if not configured
         if not self.config.pen_device:
             self.config.pen_device = self.auto_detect_pen_device()
@@ -215,48 +290,45 @@ class KindleConnector:
 
         cmd = f"cat {device}"
         log.info("Starting SSH stream for %s: %s", device_type, cmd)
-        transport = self._ssh.get_transport()
-        channel = transport.open_session()
-        channel.exec_command(cmd)
-
-        last_recv = 0.0
-        last_report = time.monotonic()
-        max_recv_gap = 0.0
-        max_recv_bytes = 0
-        recvs = 0
         try:
-            while self._running:
-                data = channel.recv(parser.event_size * 64)
-                now = time.monotonic()
-                if not data:
-                    if not self._running:
+            with self._worker_channel(cmd, "pen") as channel:
+                if channel is None:
+                    return
+                last_recv = 0.0
+                last_report = time.monotonic()
+                max_recv_gap = 0.0
+                max_recv_bytes = 0
+                recvs = 0
+                while self._running:
+                    data = self._recv(channel, parser.event_size * 64)
+                    now = time.monotonic()
+                    if not data:
+                        if not self._running:
+                            break
+                        log.warning("SSH channel for %s closed", device_type)
                         break
-                    log.warning("SSH channel for %s closed", device_type)
-                    break
 
-                if last_recv:
-                    gap = (now - last_recv) * 1000.0
-                    if gap > max_recv_gap:
-                        max_recv_gap = gap
-                last_recv = now
-                recvs += 1
-                if len(data) > max_recv_bytes:
-                    max_recv_bytes = len(data)
-                if now - last_report >= 1.0:
-                    log.debug("reader[%s]: %d recvs, max_gap=%.1fms, max_bytes=%d",
-                              device_type, recvs, max_recv_gap, max_recv_bytes)
-                    last_report = now
-                    max_recv_gap = 0.0
-                    max_recv_bytes = 0
-                    recvs = 0
+                    if last_recv:
+                        gap = (now - last_recv) * 1000.0
+                        if gap > max_recv_gap:
+                            max_recv_gap = gap
+                    last_recv = now
+                    recvs += 1
+                    if len(data) > max_recv_bytes:
+                        max_recv_bytes = len(data)
+                    if now - last_report >= 1.0:
+                        log.debug("reader[%s]: %d recvs, max_gap=%.1fms, max_bytes=%d",
+                                  device_type, recvs, max_recv_gap, max_recv_bytes)
+                        last_report = now
+                        max_recv_gap = 0.0
+                        max_recv_bytes = 0
+                        recvs = 0
 
-                for event in parser.feed(data):
-                    self._dispatch_queue.put(event)
+                    for event in parser.feed(data):
+                        self._dispatch_queue.put(event)
         except Exception as e:
             if self._running:
                 log.error("Error reading %s: %s", device_type, e)
-        finally:
-            channel.close()
 
     def _dispatch_loop(self) -> None:
         """Dispatch queued events to callbacks, coalescing redundant move events.
@@ -388,7 +460,7 @@ class KindleConnector:
                 'cat /tmp/tablet-rotation 2>/dev/null | tail -n1'
             )
             initial = stdout.read().decode().strip()
-            if initial:
+            if initial and self._running:
                 try:
                     last_value = int(initial)
                     self._dispatch_queue.put(("control", ControlCode.CTRL_ROTATION, last_value))
@@ -398,39 +470,35 @@ class KindleConnector:
             pass
 
         cmd = 'touch /tmp/tablet-rotation && tail -f /tmp/tablet-rotation'
-        transport = self._ssh.get_transport()
-        channel = transport.open_session()
-        channel.exec_command(cmd)
-        self._rotation_channel = channel
-
-        buf = b""
         try:
-            while self._running:
-                data = channel.recv(256)
-                if not data:
-                    if not self._running:
+            with self._worker_channel(cmd, "rotation") as channel:
+                if channel is None:
+                    return
+                buf = b""
+                while self._running:
+                    data = self._recv(channel, 256)
+                    if not data:
+                        if not self._running:
+                            break
+                        log.warning("Rotation monitor channel closed")
                         break
-                    log.warning("Rotation monitor channel closed")
-                    break
-                buf += data
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        angle = int(line)
-                        if angle != last_value:
-                            last_value = angle
-                            log.info("Rotation file changed: %d", angle)
-                            self._dispatch_queue.put(("control", ControlCode.CTRL_ROTATION, angle))
-                    except ValueError:
-                        pass
+                    buf += data
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            angle = int(line)
+                            if angle != last_value:
+                                last_value = angle
+                                log.info("Rotation file changed: %d", angle)
+                                self._dispatch_queue.put(("control", ControlCode.CTRL_ROTATION, angle))
+                        except ValueError:
+                            pass
         except Exception as e:
             if self._running:
                 log.error("Rotation monitor error: %s", e)
-        finally:
-            channel.close()
 
     def _start_shortcut_monitor(self) -> None:
         """Monitor /tmp/tablet-shortcut for shortcut button presses written by tablet-ui."""
@@ -446,39 +514,35 @@ class KindleConnector:
         log.info("Starting shortcut monitor (tailing /tmp/tablet-shortcut)")
 
         cmd = '> /tmp/tablet-shortcut && tail -f /tmp/tablet-shortcut'
-        transport = self._ssh.get_transport()
-        channel = transport.open_session()
-        channel.exec_command(cmd)
-        self._shortcut_channel = channel
-
-        buf = b""
         try:
-            while self._running:
-                data = channel.recv(256)
-                if not data:
-                    if not self._running:
+            with self._worker_channel(cmd, "shortcut") as channel:
+                if channel is None:
+                    return
+                buf = b""
+                while self._running:
+                    data = self._recv(channel, 256)
+                    if not data:
+                        if not self._running:
+                            break
+                        log.warning("Shortcut monitor channel closed")
                         break
-                    log.warning("Shortcut monitor channel closed")
-                    break
-                buf += data
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        shortcut_id = int(line)
-                        log.info("Shortcut triggered: %d", shortcut_id)
-                        self._dispatch_queue.put(
-                            ("control", ControlCode.CTRL_SHORTCUT, shortcut_id)
-                        )
-                    except ValueError:
-                        pass
+                    buf += data
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            shortcut_id = int(line)
+                            log.info("Shortcut triggered: %d", shortcut_id)
+                            self._dispatch_queue.put(
+                                ("control", ControlCode.CTRL_SHORTCUT, shortcut_id)
+                            )
+                        except ValueError:
+                            pass
         except Exception as e:
             if self._running:
                 log.error("Shortcut monitor error: %s", e)
-        finally:
-            channel.close()
 
     def _start_tcp_streaming(self) -> None:
         """Connect to the tablet-daemon running on the Kindle via TCP."""
@@ -509,23 +573,33 @@ class KindleConnector:
         port = self.config.kindle.stream_port
 
         log.info("Connecting to tablet-daemon at %s:%d...", host, port)
-        retries = 5
         sock = None
-        for attempt in range(retries):
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        for attempt in range(5):
+            if not self._running:
+                return
+            candidate = None
             try:
-                s.settimeout(5)
-                s.connect((host, port))
-                s.settimeout(None)
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock = s
+                candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                candidate.settimeout(5)
+                candidate.connect((host, port))
+                candidate.settimeout(0.25)
+                candidate.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if not self._running:
+                    return
+                sock = candidate
                 log.info("Connected to tablet-daemon.")
                 break
             except (ConnectionRefusedError, socket.timeout):
-                s.close()
-                log.warning("Connection attempt %d/%d failed, retrying...",
-                            attempt + 1, retries)
-                time.sleep(1)
+                log.warning("Connection attempt %d/5 failed, retrying...", attempt + 1)
+            except Exception as exc:
+                if self._running:
+                    log.error("TCP initialization error: %s", exc)
+                return
+            finally:
+                if candidate is not None and sock is not candidate:
+                    self._close_resource(candidate)
+            if attempt < 4 and self._cancel.wait(1):
+                return
 
         if sock is None:
             log.error("Could not connect to tablet-daemon")
@@ -538,8 +612,9 @@ class KindleConnector:
         max_recv_bytes = 0
         recvs = 0
         try:
+            self._ready["pen"].set()
             while self._running:
-                data = sock.recv(parser.event_size * 64)
+                data = self._recv(sock, parser.event_size * 64)
                 now = time.monotonic()
                 if not data:
                     break
@@ -566,50 +641,42 @@ class KindleConnector:
             if self._running:
                 log.error("TCP read error: %s", e)
         finally:
-            sock.close()
+            self._ready["pen"].clear()
+            self._close_resource(sock)
 
     def stop(self) -> None:
-        """Stop streaming and disconnect."""
+        """Cancel workers and confirm termination before relinquishing ownership.
+
+        Remote process cleanup is best-effort and still uses the existing
+        commands. Closing the parent SSH transport interrupts child operations;
+        TCP workers observe cancellation through bounded socket reads.
+        A timed-out worker remains tracked and prevents a new connection.
+        """
+        if threading.current_thread() in self._threads:
+            raise RuntimeError("A worker cannot stop its own connector")
         self._running = False
-
-        # Close monitor channels first — this unblocks the recv() calls in the
-        # monitor loops immediately, so the threads exit cleanly without waiting
-        # for the 3-second join timeout.
-        for ch_attr in ("_rotation_channel", "_shortcut_channel"):
-            ch = getattr(self, ch_attr, None)
-            if ch is not None:
-                try:
-                    ch.close()
-                except Exception:
-                    pass
-                setattr(self, ch_attr, None)
-
-        # Kill the remote tail processes on the Kindle so they don't linger
-        # after the SSH session ends (dropbear doesn't reliably send SIGHUP).
-        if self._ssh:
+        ssh = self._ssh
+        if ssh is not None:
             try:
-                self._ssh.exec_command(
+                ssh.exec_command(
                     "pkill -f 'tail.*tablet-rotation' 2>/dev/null; "
                     "pkill -f 'tail.*tablet-shortcut' 2>/dev/null"
                 )
-            except Exception:
-                pass
-
-        # If in TCP mode, also kill the streaming daemon
-        if self.config.mode == "tcp" and self._ssh:
-            try:
-                self._ssh.exec_command("pkill -f 'tablet-daemon' 2>/dev/null")
-            except Exception:
-                pass
-
-        for t in self._threads:
-            t.join(timeout=3)
-        self._threads.clear()
-
-        if self._ssh:
-            try:
-                self._ssh.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Remote monitor cleanup failed: %s", exc)
+            if self.config.mode == "tcp":
+                try:
+                    ssh.exec_command("pkill -f 'tablet-daemon' 2>/dev/null")
+                except Exception as exc:
+                    log.warning("Remote daemon cleanup failed: %s", exc)
+            self._close_resource(ssh)
             self._ssh = None
+
+        deadline = time.monotonic() + 6
+        for t in self._threads:
+            t.join(timeout=max(0, deadline - time.monotonic()))
+        self._threads[:] = [t for t in self._threads if t.is_alive()]
+        if self._threads:
+            raise TimeoutError("Connector workers still running: " +
+                               ", ".join(t.name for t in self._threads))
         log.info("Disconnected from Kindle.")

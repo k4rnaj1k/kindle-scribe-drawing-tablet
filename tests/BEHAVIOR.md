@@ -156,3 +156,51 @@ session ownership are intentionally deferred to Class III discussion. The
 queue remains unbounded; lossless delivery during overload can grow backlog
 and latency. Second-button edges reach the handler, but native second-button
 action is not implemented by this patch. No native backend/Kindle changes.
+
+## Patch 0007: Class III-A — worker resource ownership
+
+This is the first Class III patch, not the complete session redesign. The
+connector owns the parent SSH client, cancellation signal and worker list.
+A serialized external controller calls `connect`, `start_streaming`, and
+`stop`; workers do not call `stop` or mutate cancellation. The full drawing
+session owner, worker failure messages and termination policy are deferred.
+
+Each long-lived SSH stream acquires, uses and closes its own channel in a
+single worker scope. Open/exec failures reach the same cleanup path as read
+failures. A cancelled worker that receives a channel late does not start
+reading, and one cancelled before exec does not start the command. Readiness
+is communicated with `threading.Event` rather than exposing channel handles.
+Each TCP reader owns its candidate sockets during connection attempts and
+its connected socket during streaming. Failed setup closes the candidate;
+retry waits and bounded reads observe cancellation. Idle read timeouts are
+not EOF. The owner may close the parent SSH transport to interrupt child
+I/O; it never directly closes a child's channel. Transport close failures
+are logged, rather than silently ignored.
+
+`stop` requests cancellation, attempts existing remote process cleanup,
+closes the parent transport, and joins all tracked workers against one
+six-second join budget. That budget applies to joins, not the entire call:
+remote command acknowledgement, transport close, DNS and native callbacks
+are not guaranteed to be interruptible. A worker which has not terminated
+remains tracked; stop raises rather than declaring success, and reconnect
+is rejected while any previous worker remains tracked. Repeated stop is
+safe once workers have terminated. A failed SSH connect closes its local
+unpublished client. No new dependencies or public callback changes.
+
+Five expected failures are now regular regressions. New deterministic
+tests exercise worker-thread ownership of channel disposal, cancellation
+while exec/connect is in progress, timeout versus EOF, close failures,
+TCP setup/retry failure paths, refused reuse after a failed join, partial
+SSH connection failure and duplicate stream start. An additional real
+loopback SSH test stops an idle session without first ending the input
+stream. Existing readiness/stop tests now observe worker acknowledgements
+and actual resource disposal instead of assigning shared channel handles.
+
+Expected full suite: 123 tests, 114 ordinary passes, 9 expected failures.
+Five remaining Class III scenarios cover disconnect notification, input
+release (direct and network-loss), remote UI restoration on failed startup,
+and parser state contamination on reconnect. These are deliberately not
+fixed here. End-to-end failure decisions, release ordering, session-local
+state, bounded backpressure, remote recovery and GUI/native validation
+remain outside this patch. Local tests use real connector logic with
+scripted transports; real SSH verification requires Paramiko.

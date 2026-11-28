@@ -42,6 +42,9 @@ class ScriptedChannel:
     def exec_command(self, command):
         self.commands.append(command)
 
+    def settimeout(self, value):
+        self.timeout = value
+
     def recv(self, size):
         self.reads += 1
         if not self.chunks:
@@ -68,7 +71,7 @@ class ScriptedSSH:
     def get_transport(self):
         return self
 
-    def open_session(self):
+    def open_session(self, timeout=None):
         return self.channel
 
     def exec_command(self, command):
@@ -178,8 +181,6 @@ def wait_for_session(stub, connector, timeout=5):
     deadline = time.monotonic() + timeout
     stub.wait_for_stream(timeout)
     stub.wait_for_monitors(max(0, deadline - time.monotonic()))
-    while not all(getattr(connector, attr, None) is not None
-                  for attr in ('_rotation_channel', '_shortcut_channel')):
-        if time.monotonic() >= deadline:
-            raise TimeoutError('client monitor channels did not initialize')
-        time.sleep(.001)
+    for name in ('pen', 'rotation', 'shortcut'):
+        if not connector._ready[name].wait(max(0, deadline - time.monotonic())):
+            raise TimeoutError(f'client {name} channel did not initialize')

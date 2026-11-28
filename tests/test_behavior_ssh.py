@@ -86,6 +86,17 @@ class SSHBehaviorTests(unittest.TestCase):
             self.assertEqual([call_signature(call.name, call.args) for call in r.calls],
                              expected_calls(expected) + [('shortcut', (5,))])
 
+    def test_stop_idle_session_joins_all_workers_without_stream_eof(self):
+        with session() as (stub, r, c):
+            workers = tuple(c._threads)
+            # No end_stream(): cancellation must interrupt idle I/O itself.
+            c.stop()
+            self.assertFalse(c._threads)
+            self.assertTrue(all(not t.is_alive() for t in workers))
+            self.assertFalse(any(event.is_set() for event in c._ready.values()))
+            self.assertIsNone(c._ssh)
+            self.assertEqual(names(r), [])
+
     def test_two_fresh_connections_do_not_share_pen_state(self):
         for _ in range(2):
             with session() as (stub, r, _):

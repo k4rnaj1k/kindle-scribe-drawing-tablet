@@ -31,15 +31,12 @@ class MonitorLifecycleTests(unittest.TestCase):
             c.stop()
         self.assertIsNone(escaped, 'channel initialization error escaped worker')
 
-    @unittest.expectedFailure
     def test_bug_rotation_monitor_open_failure_is_contained(self):
         self.verify_open_failure('_rotation_monitor_loop')
 
-    @unittest.expectedFailure
     def test_bug_shortcut_monitor_open_failure_is_contained(self):
         self.verify_open_failure('_shortcut_monitor_loop')
 
-    @unittest.expectedFailure
     def test_bug_pen_reader_open_failure_is_contained(self):
         c = KindleConnector(config_for())
         c._running = True
@@ -54,7 +51,6 @@ class MonitorLifecycleTests(unittest.TestCase):
             c.stop()
         self.assertIsNone(escaped, 'pen channel initialization error escaped worker')
 
-    @unittest.expectedFailure
     def test_bug_monitor_exec_failure_closes_open_channel(self):
         channel = ScriptedChannel()
         channel.exec_command = Mock(side_effect=ConnectionResetError('injected exec failure'))
@@ -72,7 +68,6 @@ class MonitorLifecycleTests(unittest.TestCase):
         self.assertTrue(closed and escaped is None,
                         f'channel closed={closed}, escaped={escaped!r}')
 
-    @unittest.expectedFailure
     def test_bug_stop_while_monitor_opening_does_not_publish_stale_channel(self):
         c = KindleConnector(config_for())
         channel = ScriptedChannel()
@@ -83,7 +78,7 @@ class MonitorLifecycleTests(unittest.TestCase):
         c._running = True
         errors = []
 
-        def open_session():
+        def open_session(timeout=None):
             opening.set()
             if not allow_open.wait(2):
                 raise RuntimeError('test failed to release open gate')
@@ -92,7 +87,7 @@ class MonitorLifecycleTests(unittest.TestCase):
         original_exec = ssh.exec_command
         def exec_command(command):
             if 'pkill' in command:
-                # stop() has set _running=False and checked monitor channels.
+                # stop() has sent cancellation before remote cleanup.
                 allow_open.set()
             return original_exec(command)
 
@@ -111,7 +106,7 @@ class MonitorLifecycleTests(unittest.TestCase):
             if not opening.wait(2):
                 raise RuntimeError('monitor did not reach open gate')
             c.stop()
-            stale_channel = c._shortcut_channel
+            stale_ready = c._ready['shortcut'].is_set()
         finally:
             allow_open.set()
             join_workers([worker])
@@ -119,7 +114,9 @@ class MonitorLifecycleTests(unittest.TestCase):
         if errors:
             raise RuntimeError(f'worker raised unexpectedly: {errors}')
         # The shutdown must leave no active channel or reference to one.
-        self.assertIsNone(stale_channel)
+        self.assertFalse(stale_ready)
+        self.assertEqual(channel.commands, [])  # late acquisition never executes
+        self.assertFalse(c._threads)
         self.assertTrue(channel.closed)
 
     @unittest.expectedFailure
@@ -131,7 +128,8 @@ class MonitorLifecycleTests(unittest.TestCase):
         # Reuse the connector after stop; fake the SSH connection but exercise
         # the actual start_streaming initialization (without starting threads).
         c._ssh = ScriptedSSH(responses=[b'event2:Wacom Pen\n', b''])
-        with patch('kindle_tablet.connector.threading.Thread'):
+        with patch('kindle_tablet.connector.threading.Thread') as thread:
+            thread.return_value.is_alive.return_value = False
             c.start_streaming()
         c = run_reader([fresh], c)
         result = [(item[1].x, item[1].in_range) for item in queued(c) if item[0] == 'pen']
@@ -148,6 +146,209 @@ class MonitorLifecycleTests(unittest.TestCase):
                 getattr(c, method)()
                 self.assertTrue(channel.closed)
                 c.stop()
+
+
+class WorkerOwnershipTests(unittest.TestCase):
+    def test_worker_alone_closes_child_channel(self):
+        for name, method, args in (
+                ('pen', '_ssh_read_loop', (DEVICE, 'pen')),
+                ('rotation', '_rotation_monitor_loop', ()),
+                ('shortcut', '_shortcut_monitor_loop', ())):
+            with self.subTest(worker=name):
+                c = KindleConnector(config_for())
+                child = ScriptedChannel()
+                close_threads = []
+                started = threading.Event()
+                def recv(size):
+                    started.set()
+                    if not c._cancel.wait(2):
+                        raise RuntimeError('test failed to cancel worker')
+                    return b''
+                def close():
+                    close_threads.append(threading.get_ident())
+                    child.closed = True
+                child.recv = recv
+                child.close = close
+                # The fake parent has a separate channel; its close must not
+                # disguise direct child cleanup by the controller.
+                ssh = ScriptedSSH()
+                ssh.open_session = Mock(return_value=child)
+                c._ssh = ssh
+                c._running = True
+                worker = threading.Thread(target=getattr(c, method), args=args)
+                c._threads.append(worker)
+                worker.start()
+                try:
+                    self.assertTrue(started.wait(2))
+                    self.assertTrue(c._ready[name].is_set())
+                finally:
+                    c.stop()
+                    join_workers([worker])
+                self.assertEqual(close_threads, [worker.ident])
+                self.assertTrue(child.closed and ssh.closed)
+                self.assertFalse(c._ready[name].is_set())
+
+    def test_cancel_during_exec_closes_channel_without_reading(self):
+        c = KindleConnector(config_for())
+        child = ScriptedChannel([b'1\n'])
+        ssh = ScriptedSSH()
+        c._ssh = ssh
+        ssh.open_session = Mock(return_value=child)
+        entering = threading.Event()
+        def exec_command(command):
+            entering.set()
+            if not c._cancel.wait(2):
+                raise RuntimeError('test failed to cancel worker')
+        child.exec_command = exec_command
+        c._running = True
+        worker = threading.Thread(target=c._shortcut_monitor_loop)
+        c._threads.append(worker)
+        worker.start()
+        try:
+            self.assertTrue(entering.wait(2))
+        finally:
+            c.stop()
+            join_workers([worker])
+        self.assertTrue(child.closed)
+        self.assertEqual(child.reads, 0)
+        self.assertFalse(c._ready['shortcut'].is_set())
+        self.assertEqual(queued(c), [])
+
+    def test_read_timeout_is_not_end_of_stream(self):
+        import socket
+        d = Digitizer()
+        c = run_reader([socket.timeout('idle'), d.report(in_range=True, x=27)])
+        self.assertEqual([item[1].x for item in queued(c)], [27])
+        self.assertFalse(c._ready['pen'].is_set())
+
+    def test_close_failure_is_reported_and_readiness_cleared(self):
+        c = KindleConnector(config_for())
+        channel = ScriptedChannel()
+        channel.close = Mock(side_effect=OSError('injected channel close failure'))
+        c._ssh = ScriptedSSH(channel)
+        c._running = True
+        with self.assertLogs('kindle_tablet.connector', level='WARNING') as logs:
+            c._shortcut_monitor_loop()
+        channel.close.assert_called_once()
+        self.assertFalse(c._ready['shortcut'].is_set())
+        self.assertTrue(any('injected channel close failure' in line for line in logs.output))
+
+    def test_tcp_setup_failure_releases_candidate_socket(self):
+        from tests.test_behavior_connector import ScriptedSocket
+        c = KindleConnector(config_for())
+        sock = ScriptedSocket()
+        sock.setsockopt = Mock(side_effect=OSError('injected setup failure'))
+        c._running = True
+        with patch('kindle_tablet.connector.socket.socket', return_value=sock):
+            c._tcp_read_loop()
+        self.assertTrue(sock.closed)
+        self.assertFalse(c._ready['pen'].is_set())
+        self.assertEqual(sock.reads, 0)
+
+    def test_tcp_cancellation_during_connect_closes_worker_socket(self):
+        from tests.test_behavior_connector import ScriptedSocket
+        c = KindleConnector(config_for())
+        sock = ScriptedSocket()
+        entering = threading.Event()
+        def connect(address):
+            entering.set()
+            if not c._cancel.wait(2):
+                raise RuntimeError('test failed to cancel worker')
+        sock.connect = connect
+        c._running = True
+        worker = threading.Thread(target=c._tcp_read_loop)
+        c._threads.append(worker)
+        with patch('kindle_tablet.connector.socket.socket', return_value=sock):
+            worker.start()
+            try:
+                self.assertTrue(entering.wait(2))
+            finally:
+                c.stop()
+                join_workers([worker])
+        self.assertTrue(sock.closed)
+        self.assertEqual(sock.reads, 0)
+        self.assertFalse(c._ready['pen'].is_set())
+
+    def test_idle_tcp_read_timeout_allows_worker_owned_shutdown(self):
+        import socket
+        from tests.test_behavior_connector import ScriptedSocket
+        c = KindleConnector(config_for())
+        sock = ScriptedSocket()
+        entering = threading.Event()
+        close_threads = []
+        def recv(size):
+            entering.set()
+            c._cancel.wait(2)
+            raise socket.timeout('idle')
+        def close():
+            close_threads.append(threading.get_ident())
+            sock.closed = True
+        sock.recv = recv
+        sock.close = close
+        c._running = True
+        worker = threading.Thread(target=c._tcp_read_loop)
+        c._threads.append(worker)
+        with patch('kindle_tablet.connector.socket.socket', return_value=sock):
+            worker.start()
+            try:
+                self.assertTrue(entering.wait(2))
+                self.assertTrue(c._ready['pen'].is_set())
+            finally:
+                c.stop()
+                join_workers([worker])
+        self.assertEqual(close_threads, [worker.ident])
+        self.assertTrue(sock.closed)
+        self.assertFalse(c._ready['pen'].is_set())
+
+    def test_tcp_retry_cancellation_prevents_further_acquisition(self):
+        from tests.test_behavior_connector import ScriptedSocket
+        c = KindleConnector(config_for())
+        sock = ScriptedSocket(fail=True)
+        c._running = True
+        def cancel_on_retry(timeout):
+            c._running = False
+            return True
+        with patch('kindle_tablet.connector.socket.socket', return_value=sock) as factory, \
+             patch.object(c._cancel, 'wait', side_effect=cancel_on_retry):
+            c._tcp_read_loop()
+        factory.assert_called_once()
+        self.assertTrue(sock.closed)
+
+    def test_failed_join_retains_worker_and_blocks_reuse(self):
+        c = KindleConnector(config_for())
+        worker = Mock(name='stuck worker')
+        worker.name = 'stuck-worker'
+        worker.is_alive.return_value = True
+        c._threads.append(worker)
+        c._running = True
+        with self.assertRaisesRegex(TimeoutError, 'stuck-worker'):
+            c.stop()
+        self.assertEqual(c._threads, [worker])
+        self.assertFalse(c._running)
+        with self.assertRaisesRegex(RuntimeError, 'Stop the previous connection'):
+            c.connect()
+        worker.is_alive.return_value = False
+        c.stop()
+        self.assertFalse(c._threads)
+
+    def test_connection_failure_closes_unpublished_transport(self):
+        c = KindleConnector(config_for())
+        with patch('kindle_tablet.connector.paramiko.SSHClient', create=True) as factory, \
+             patch('kindle_tablet.connector.paramiko.AutoAddPolicy', create=True):
+            factory.return_value.connect.side_effect = OSError('injected connect failure')
+            with self.assertRaisesRegex(OSError, 'injected connect failure'):
+                c.connect()
+            factory.return_value.close.assert_called_once()
+        self.assertIsNone(c._ssh)
+
+    def test_duplicate_stream_start_is_rejected(self):
+        c = KindleConnector(config_for())
+        c._ssh = ScriptedSSH()
+        c._running = True
+        with self.assertRaisesRegex(RuntimeError, 'Stop the previous stream'):
+            c.start_streaming()
+        c.stop()
+
 
 
 class EmulatorCleanupTests(unittest.TestCase):
@@ -315,6 +516,7 @@ class ConnectorAdditionalTests(unittest.TestCase):
         c._ssh = ssh
         with patch('kindle_tablet.connector.threading.Thread') as thread, \
              patch('kindle_tablet.connector.time.sleep'):
+            thread.return_value.is_alive.return_value = False
             c.start_streaming()
             self.assertEqual(thread.call_count, 4)
             self.assertTrue(c._running)
@@ -341,14 +543,11 @@ class ConnectorAdditionalTests(unittest.TestCase):
         c.config.mode = 'tcp'
         ssh = ScriptedSSH(responses=[OSError('tail cleanup'), OSError('daemon cleanup')])
         ssh.close = Mock(side_effect=OSError('transport already gone'))
-        channel = ScriptedChannel()
-        channel.close = Mock(side_effect=OSError('channel already gone'))
         c._ssh = ssh
-        c._rotation_channel = channel
         c._running = True
         c.stop()
         self.assertIsNone(c._ssh)
-        self.assertIsNone(c._rotation_channel)
+        self.assertFalse(c._ready['rotation'].is_set())
         self.assertFalse(c._running)
         self.assertEqual(len(ssh.commands), 2)
 

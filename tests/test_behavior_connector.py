@@ -263,14 +263,31 @@ class MonitorBehaviorTests(unittest.TestCase):
         ssh = ScriptedSSH()
         c._ssh = ssh
         channels = [ScriptedChannel(), ScriptedChannel()]
-        c._rotation_channel, c._shortcut_channel = channels
+        from unittest.mock import Mock
+        ssh.open_session = Mock(side_effect=channels)
+        # Each worker blocks in its own read until the controller cancels.
+        for channel in channels:
+            def until_cancelled(size):
+                c._cancel.wait(2)
+                return b''
+            channel.recv = until_cancelled
         c._running = True
-        c.stop()
+        try:
+            c._start_rotation_monitor()
+            self.assertTrue(c._ready['rotation'].wait(2))
+            c._start_shortcut_monitor()
+            self.assertTrue(c._ready['shortcut'].wait(2))
+            workers = tuple(c._threads)
+        finally:
+            c.stop()
         c.stop()
         self.assertTrue(ssh.closed)
         self.assertTrue(all(channel.closed for channel in channels))
+        self.assertTrue(all(not t.is_alive() for t in workers))
         self.assertFalse(c._running)
         self.assertIsNone(c._ssh)
+        self.assertFalse(any(event.is_set() for event in c._ready.values()))
+
 
 
 class ScriptedSocket(ScriptedChannel):
@@ -299,7 +316,7 @@ class TcpReaderBehaviorTests(unittest.TestCase):
         second = ScriptedSocket(list(fragments(report, (3, 5, 17))))
         c._running = True
         with patch('kindle_tablet.connector.socket.socket', side_effect=[first, second]), \
-             patch('kindle_tablet.connector.time.sleep'):
+             patch.object(c._cancel, 'wait', return_value=False):
             c._tcp_read_loop()
         self.assertTrue(first.closed and second.closed)
         self.assertEqual(second.address, ('127.0.0.1', c.config.kindle.stream_port))
@@ -310,7 +327,7 @@ class TcpReaderBehaviorTests(unittest.TestCase):
         sockets = [ScriptedSocket(fail=True) for _ in range(5)]
         c._running = True
         with patch('kindle_tablet.connector.socket.socket', side_effect=sockets) as factory, \
-             patch('kindle_tablet.connector.time.sleep'):
+             patch.object(c._cancel, 'wait', return_value=False):
             c._tcp_read_loop()
         self.assertEqual(factory.call_count, 5)
         self.assertTrue(all(s.closed for s in sockets))
