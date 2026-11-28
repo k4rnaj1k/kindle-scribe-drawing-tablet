@@ -1,0 +1,252 @@
+"""Deterministic regressions at the remote I/O boundary of the real connector.
+
+Unlike localhost SSH, scripted recv() results make batching and ordering bugs
+reproducible without timing assumptions. No socket connects to a real device.
+"""
+import struct
+import unittest
+from unittest.mock import patch
+
+from kindle_tablet.connector import KindleConnector
+from kindle_tablet.events import ControlCode
+from tests.behavior_support import (ScriptedChannel, ScriptedSSH, config_for,
+                                    drain, handler_for, names, pen, queued, run_reader)
+from tests.kindle_stub import DEVICE, Digitizer, fragments
+
+
+def signatures(items):
+    return [(i[1].x, i[1].touching, i[1].in_range, i[1].pressure)
+            for i in items if i[0] == 'pen']
+
+
+class ReaderBehaviorTests(unittest.TestCase):
+    def test_discovery_selects_pen_and_reports_missing(self):
+        c = KindleConnector(config_for())
+        c._ssh = ScriptedSSH(responses=[b'invalid\nevent0:gpio-keys\nevent7:Wacom Pen\n',
+                                        b'event0:gpio-keys\nevent1:touchscreen\n'])
+        self.assertEqual(c.auto_detect_pen_device(), '/dev/input/event7')
+        with self.assertRaises(RuntimeError):
+            c.auto_detect_pen_device()
+
+    def test_requires_connection(self):
+        c = KindleConnector(config_for())
+        for fn in [c.detect_devices, lambda: c.read_device_caps(DEVICE), c.start_streaming]:
+            with self.subTest(fn=fn):
+                with self.assertRaises(RuntimeError):
+                    fn()
+
+    def test_capability_discovery_updates_config(self):
+        c = KindleConnector(config_for())
+        c._ssh = ScriptedSSH(responses=[b'00:10:8000\n01:20:12000\n18:0:2047\n1a:-45:45\n'])
+        c.update_config_from_device(DEVICE)
+        tc = c.config.tablet
+        self.assertEqual((tc.kindle_max_x, tc.kindle_max_y, tc.kindle_max_pressure),
+                         (8000, 12000, 2047))
+
+    def test_capability_failure_keeps_defaults(self):
+        c = KindleConnector(config_for())
+        expected = vars(c.config.tablet).copy()
+        c._ssh = ScriptedSSH(responses=[OSError('simulated device error')])
+        c.update_config_from_device(DEVICE)
+        self.assertEqual(vars(c.config.tablet), expected)
+
+    def test_report_per_read_preserves_snapshots(self):
+        d = Digitizer()
+        reports = [d.report(in_range=True, x=10), d.report(touching=True, pressure=400),
+                   d.report(x=20, pressure=900), d.report(touching=False, pressure=0),
+                   d.report(in_range=False)]
+        c = run_reader(reports)
+        self.assertEqual(signatures(queued(c)), [(10, False, True, 0), (10, True, True, 400),
+                          (20, True, True, 900), (20, False, True, 0), (20, False, False, 0)])
+
+    def test_fragmented_report_and_partial_eof(self):
+        d = Digitizer()
+        report = d.report(in_range=True, x=100)
+        trailing = d.report(x=200)
+        c = run_reader([*fragments(report, (1, 7, 13)), trailing[:7]])
+        self.assertEqual(signatures(queued(c)), [(100, False, True, 0)])
+
+    def test_reader_io_error_closes_channel(self):
+        c = run_reader([Digitizer().report(in_range=True, x=12), OSError('wire lost')])
+        self.assertEqual(signatures(queued(c)), [(12, False, True, 0)])
+
+    def test_control_records_are_forwarded(self):
+        control = struct.pack('<IIHHi', 0, 0, 0xff, 3, 5)
+        c = run_reader([control[:9], control[9:]])
+        self.assertEqual(queued(c), [('control', 3, 5)])
+
+    @unittest.expectedFailure
+    def test_bug_batched_reads_preserve_each_pen_state(self):
+        d = Digitizer()
+        reports = [d.report(in_range=True, x=10), d.report(touching=True, pressure=400),
+                   d.report(x=20, pressure=900), d.report(touching=False, pressure=0),
+                   d.report(in_range=False)]
+        payload = b''.join(reports)
+        self.assertLessEqual(len(payload), 1024)
+        actual = signatures(queued(run_reader([payload])))
+        self.assertEqual(actual, [(10, False, True, 0), (10, True, True, 400),
+                                  (20, True, True, 900), (20, False, True, 0),
+                                  (20, False, False, 0)])
+
+    @unittest.expectedFailure
+    def test_bug_reader_disconnect_notifies_consumer(self):
+        c = run_reader([Digitizer().report(in_range=True, x=10)])
+        self.assertIn(('control', ControlCode.CTRL_DISCONNECT, 0), queued(c))
+
+
+class DispatchBehaviorTests(unittest.TestCase):
+    def dispatch(self, items):
+        result = []
+        c = KindleConnector(config_for(), lambda p: result.append(('pen', p)),
+                            lambda code, value: result.append(('control', code, value)))
+        for item in items:
+            c._dispatch_queue.put(item)
+        drain(c)
+        return result
+
+    def test_single_pen_and_single_control(self):
+        p = pen(x=100)
+        self.assertEqual(self.dispatch([('pen', p)]), [('pen', p)])
+        self.assertEqual(self.dispatch([('control', 3, 5)]), [('control', 3, 5)])
+
+    def test_hover_coalescing_keeps_latest_position(self):
+        frames = [pen(x=x) for x in range(1, 20)]
+        result = self.dispatch([('pen', p) for p in frames])
+        # Both no coalescing and safe coalescing are acceptable.
+        actual = [p.x for _, p in result]
+        self.assertEqual(actual[-1], 19)
+        self.assertEqual(actual, sorted(set(actual)))
+
+    def test_two_distinct_transitions_keep_order(self):
+        items = [('pen', pen()), ('pen', pen(touching=True, pressure=400))]
+        self.assertEqual(self.dispatch(items), items)
+
+    @unittest.expectedFailure
+    def test_bug_backlog_preserves_contact_transitions_in_fifo_order(self):
+        items = [('pen', pen(x=i, touching=touch, pressure=500 if touch else 0))
+                 for i, touch in enumerate([False, True, False, True, False], 1)]
+        self.assertEqual(self.dispatch(items), items)
+
+    @unittest.expectedFailure
+    def test_bug_control_cannot_move_behind_later_pen_events(self):
+        items = [('pen', pen(x=10)), ('control', 1, 90),
+                 ('pen', pen(x=20, touching=True, pressure=100))]
+        self.assertEqual(self.dispatch(items), items)
+
+    @unittest.expectedFailure
+    def test_bug_second_button_edges_survive_coalescing(self):
+        items = [('pen', pen(button2=True)), ('pen', pen(button2=False))]
+        self.assertEqual(self.dispatch(items), items)
+
+    @unittest.expectedFailure
+    def test_bug_contact_geometry_survives_backlog(self):
+        # Contract: preserve contact samples by default, rather than silently
+        # simplifying a path. A future explicit lossy mode can be separate.
+        items = [('pen', pen(x=i, y=i*i, touching=True, pressure=500+i))
+                 for i in range(1, 9)]
+        self.assertEqual(self.dispatch(items), items)
+
+    @unittest.expectedFailure
+    def test_bug_burst_stroke_reaches_recording_backend(self):
+        handler, receiver = handler_for()
+        c = KindleConnector(handler.config, handler.on_pen, handler.on_control)
+        run_reader([b''.join(Digitizer().stroke(steps=2))], c)
+        drain(c)
+        self.assertEqual(names(receiver), ['move', 'pen_down', 'move', 'move',
+                                           'pen_up', 'pen_leave'])
+
+
+class MonitorBehaviorTests(unittest.TestCase):
+    def test_rotation_initial_value_fragmentation_and_deduplication(self):
+        values = []
+        c = KindleConnector(config_for(), on_control=lambda code, value: values.append((code, value)))
+        channel = ScriptedChannel([b'0\n9', b'0\n90\n\ninvalid\n', b'0\n'])
+        c._ssh = ScriptedSSH(channel, [b'0\n'])
+        c._running = True
+        c._rotation_monitor_loop()
+        self.assertTrue(channel.closed)
+        self.assertEqual(values, [(ControlCode.CTRL_ROTATION, i) for i in [0, 90, 0]])
+
+    def test_shortcuts_fragmented_and_repeated(self):
+        c = KindleConnector(config_for())
+        channel = ScriptedChannel([b'1\n2', b'\n\ninvalid\n1\n6\n'])
+        c._ssh = ScriptedSSH(channel)
+        c._running = True
+        c._shortcut_monitor_loop()
+        self.assertTrue(channel.closed)
+        self.assertEqual(queued(c), [('control', ControlCode.CTRL_SHORTCUT, i)
+                                     for i in [1, 2, 1, 6]])
+
+    def test_stop_is_repeatable_and_closes_monitors(self):
+        c = KindleConnector(config_for())
+        ssh = ScriptedSSH()
+        c._ssh = ssh
+        channels = [ScriptedChannel(), ScriptedChannel()]
+        c._rotation_channel, c._shortcut_channel = channels
+        c._running = True
+        c.stop()
+        c.stop()
+        self.assertTrue(ssh.closed)
+        self.assertTrue(all(channel.closed for channel in channels))
+        self.assertFalse(c._running)
+        self.assertIsNone(c._ssh)
+
+
+class ScriptedSocket(ScriptedChannel):
+    def __init__(self, chunks=(), fail=False):
+        super().__init__(chunks)
+        self.fail = fail
+        self.address = None
+
+    def settimeout(self, value):
+        pass
+
+    def setsockopt(self, *args):
+        pass
+
+    def connect(self, address):
+        self.address = address
+        if self.fail:
+            raise ConnectionRefusedError('simulated refusal')
+
+
+class TcpReaderBehaviorTests(unittest.TestCase):
+    def test_tcp_retry_then_fragmented_stream(self):
+        c = KindleConnector(config_for())
+        first = ScriptedSocket(fail=True)
+        report = Digitizer().report(in_range=True, x=100)
+        second = ScriptedSocket(list(fragments(report, (3, 5, 17))))
+        c._running = True
+        with patch('kindle_tablet.connector.socket.socket', side_effect=[first, second]), \
+             patch('kindle_tablet.connector.time.sleep'):
+            c._tcp_read_loop()
+        self.assertTrue(first.closed and second.closed)
+        self.assertEqual(second.address, ('127.0.0.1', c.config.kindle.stream_port))
+        self.assertEqual(signatures(queued(c)), [(100, False, True, 0)])
+
+    def test_tcp_exhausted_retries_close_sockets(self):
+        c = KindleConnector(config_for())
+        sockets = [ScriptedSocket(fail=True) for _ in range(5)]
+        c._running = True
+        with patch('kindle_tablet.connector.socket.socket', side_effect=sockets) as factory, \
+             patch('kindle_tablet.connector.time.sleep'):
+            c._tcp_read_loop()
+        self.assertEqual(factory.call_count, 5)
+        self.assertTrue(all(s.closed for s in sockets))
+        self.assertEqual(queued(c), [])
+
+    @unittest.expectedFailure
+    def test_bug_tcp_batched_reports_preserve_each_state(self):
+        c = KindleConnector(config_for())
+        d = Digitizer()
+        stream = b''.join([d.report(in_range=True, x=10),
+                           d.report(touching=True, pressure=500),
+                           d.report(touching=False, pressure=0)])
+        sock = ScriptedSocket([stream])
+        c._running = True
+        with patch('kindle_tablet.connector.socket.socket', return_value=sock):
+            c._tcp_read_loop()
+        self.assertTrue(sock.closed)
+        self.assertEqual(signatures(queued(c)), [(10, False, True, 0),
+                                                 (10, True, True, 500),
+                                                 (10, False, True, 0)])

@@ -1,0 +1,83 @@
+# Behavioral baseline (patch 0002)
+
+Apply after `0001-kindle-stub.patch`. This patch adds tests only; it deliberately
+preserves existing production defects and does not change the emulator protocol.
+The tests require the installed project and Paramiko, as in the previous patch.
+
+## Run
+
+```sh
+python3 -m tests.run_behavior
+python3 -m coverage erase
+python3 -m coverage run --branch --source=kindle_tablet -m tests.run_behavior
+python3 -m coverage report -m
+python3 -m coverage report --include='*/kindle_tablet/config.py,*/kindle_tablet/events.py,*/kindle_tablet/connector.py,*/kindle_tablet/main.py' -m
+```
+
+The full report includes GUI and native injection modules, which intentionally
+remain untested. Branch coverage is a different baseline from statement-only
+coverage. The CLI discovery subprocess is not necessarily included in coverage.
+No physical Kindle or native input backend is required. All test credentials
+are synthetic, any real network traffic is loopback-only, and config files
+are temporary. Do not run the ordinary CLI in drawing mode for these tests.
+
+## Test boundaries
+
+- `test_behavior_core.py`: real parser, handler and config; exhaustive single
+  split positions and 100 seeded chunking trials check framing and final state.
+  Historical state preservation is asserted separately at the reader boundary.
+- `test_behavior_connector.py`: real connector reader and dispatcher using
+  exact scripted recv chunks and a finite preloaded FIFO queue. Also covers
+  discovery, capabilities, monitor parsing, TCP retry and cleanup paths.
+  TCP socket calls are simulated, not a real TCP daemon integration.
+- `test_behavior_ssh.py`: actual localhost SSH, real connector and handler,
+  recording receiver; synchronized by receiver acknowledgments. No assumption
+  that a network write corresponds to a receive boundary.
+- `test_behavior_cli.py`: orchestration and UI-command intent with external
+  boundaries mocked; this does not simulate the actual Kindle UI/framework.
+- `behavior_support.py`: narrow test doubles and harness helpers. The direct
+  connector tests intentionally rely on current private seams; update these
+  helpers when refactoring rather than removing the behavioral assertions.
+
+## Expected failures
+
+`unittest.expectedFailure` means the test states a desired invariant that the
+legacy code appears to violate. Unexpected successes cause a nonzero suite
+exit; investigate, then remove the annotation if the behavior is correct.
+Do not turn unrelated test failures into expected failures. Standard unittest
+can classify an exception inside an expected-failure test as an expected
+failure, so inspect those tracebacks rather than trusting the summary alone.
+
+The known/anticipated failure cases cover:
+
+- SSH and TCP batched reads losing historical pen-state snapshots.
+- FIFO ordering of contact transitions and control messages under backlog.
+- Second stylus button edge loss during coalescing (not a decision about its
+  eventual native action).
+- Contact geometry loss under backlog; preservation is the proposed default
+  contract, not a claim that every lossy mode is inherently wrong.
+- A burst stroke through the real reader, dispatcher, and handler.
+- Disconnect notification and active input cleanup (including real SSH loss).
+- Out-of-range pressure/tilt normalization and rotation of tilt with position.
+- Persistence of the configured pressure floor.
+- Restoration of tablet mode when native backend creation fails.
+
+The recommended `tests.run_behavior` runner prints the tracebacks for all
+expected failures, treats non-AssertionError exceptions as errors, and returns
+a nonzero status if any tests are skipped. Ordinary unittest discovery remains
+supported. Check the failing assertion in each traceback; an infrastructure
+assertion is not evidence of the intended bug.
+
+## Still out of scope
+
+Real TCP daemon integration, real SSH rotation/shortcut monitor channels,
+real hardware traces, actual OS-level input semantics, actual Kindle UI
+restoration, sustained resource/latency benchmarks, and the GUI. The SSH stub
+currently returns EOF for unsupported monitor commands; the resulting closure
+warnings are expected. A later emulator extension should cover those channels.
+The tests do not simulate arbitrary wire corruption recovery; the unframed
+Linux binary format cannot generally resynchronize after arbitrary byte loss.
+
+The tests were authored against the upstream commit recorded in the initial
+snapshot and patch 0001. The current local production files were not available
+with contents, so review actual test results before establishing a baseline.
