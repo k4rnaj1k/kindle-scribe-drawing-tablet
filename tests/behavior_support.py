@@ -2,6 +2,7 @@
 import gc
 import io
 import queue
+import time
 from collections import deque
 
 from tests.kindle_stub import DEVICE, HOST, PASSWORD, USER
@@ -166,3 +167,19 @@ def join_workers(threads, timeout=5):
     alive = [thread.name for thread in threads if thread.is_alive()]
     if alive:
         raise RuntimeError(f'connector worker(s) still running: {alive}')
+
+
+def wait_for_session(stub, connector, timeout=5):
+    """Wait for server subscription AND client exec acknowledgement.
+
+    A server-side exec callback can run before the production worker receives
+    the SSH acknowledgement and publishes its channel reference.
+    """
+    deadline = time.monotonic() + timeout
+    stub.wait_for_stream(timeout)
+    stub.wait_for_monitors(max(0, deadline - time.monotonic()))
+    while not all(getattr(connector, attr, None) is not None
+                  for attr in ('_rotation_channel', '_shortcut_channel')):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('client monitor channels did not initialize')
+        time.sleep(.001)

@@ -24,6 +24,9 @@ CAPS = {"00": (0, 15725), "01": (0, 20966), "18": (0, 4095),
         "1a": (-90, 90), "1b": (-90, 90)}
 DEVICES = b"event0:gpio-keys\nevent1:touchscreen\nevent2:Wacom Digitizer\n"
 EOF = object()
+ROTATION_COMMAND = 'touch /tmp/tablet-rotation && tail -f /tmp/tablet-rotation'
+SHORTCUT_COMMAND = '> /tmp/tablet-shortcut && tail -f /tmp/tablet-shortcut'
+MONITOR_COMMANDS = {ROTATION_COMMAND: 'rotation', SHORTCUT_COMMAND: 'shortcut'}
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,10 @@ def route_command(command):
             and command.endswith('done')):
         payload = ''.join(f'{axis}:{lo}:{hi}\n' for axis, (lo, hi) in CAPS.items())
         return False, payload.encode(), 0
+    if command == "cat /tmp/tablet-rotation 2>/dev/null | tail -n1":
+        return False, b'', 0
+    if command in MONITOR_COMMANDS:
+        return True, b'', 0
     if command == f'cat {DEVICE}':
         return True, b'', 0
     if command == "pkill -f 'tail.*tablet-rotation' 2>/dev/null; pkill -f 'tail.*tablet-shortcut' 2>/dev/null":
@@ -146,6 +153,8 @@ class KindleStub:
         self._lock = threading.Lock()
         self._stream = None
         self._outbox = None
+        self._monitors = {}
+        self._monitor_ready = {name: threading.Event() for name in MONITOR_COMMANDS.values()}
         self._listener = None
         self._transports = []
         self._workers = []
@@ -255,11 +264,18 @@ class KindleStub:
             self._commands.append(command)
         stream, response, status = route_command(command)
         outbox = None
+        monitor = MONITOR_COMMANDS.get(" ".join(command.split()))
         try:
             channel.settimeout(2)
             if stream:
                 with self._lock:
-                    if self._stream is not None:
+                    if monitor:
+                        if monitor in self._monitors:
+                            status, response = 1, b'Monitor already subscribed\n'
+                        else:
+                            outbox = self._monitors[monitor] = queue.Queue()
+                            self._monitor_ready[monitor].set()
+                    elif self._stream is not None:
                         status, response = 1, b'Digitizer already subscribed\n'
                     else:
                         self._stream = channel
@@ -289,11 +305,34 @@ class KindleStub:
                 with self._lock:
                     self._errors.append(repr(exc))
         finally:
-            channel.close()
-            if outbox is not None:
-                with self._lock:
-                    self._stream = self._outbox = None
-                    self._ready.clear()
+            try:
+                # Peer may disconnect between close's state check and EOF send.
+                channel.close()
+            except (OSError, EOFError):
+                pass
+            finally:
+                if outbox is not None:
+                    with self._lock:
+                        if monitor:
+                            if self._monitors.get(monitor) is outbox:
+                                del self._monitors[monitor]
+                                self._monitor_ready[monitor].clear()
+                        elif self._outbox is outbox:
+                            self._stream = self._outbox = None
+                            self._ready.clear()
+
+    def wait_for_monitors(self, timeout=5):
+        deadline = time.monotonic() + timeout
+        for name, ready in self._monitor_ready.items():
+            if not ready.wait(max(0, deadline - time.monotonic())):
+                raise TimeoutError(f'no {name} subscription')
+
+    def send_monitor(self, name, data):
+        with self._lock:
+            outbox = self._monitors.get(name)
+        if outbox is None:
+            raise RuntimeError(f'no active {name} subscription')
+        outbox.put(bytes(data))
 
     def wait_for_stream(self, timeout=5):
         if not self._ready.wait(timeout):

@@ -88,7 +88,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(DEVICE, result.stdout)
             self.assertIn('Wacom Digitizer', result.stdout)
-            self.assertFalse(stub.errors, stub.errors)
+        self.assertFalse(stub.errors, stub.errors)
 
     def test_paced_stroke_through_production_handler(self):
         from kindle_tablet.config import Config
@@ -115,7 +115,8 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(connector.auto_detect_pen_device(), DEVICE)
                 self.assertEqual(connector.read_device_caps(DEVICE)['pressure'], CAPS['18'])
                 connector.start_streaming()
-                stub.wait_for_stream()
+                from tests.behavior_support import wait_for_session
+                wait_for_session(stub, connector)
                 reports = list(Digitizer().stroke(steps=3))
                 # Wait for each report to reach the receiver. This establishes
                 # a smoke baseline, deliberately not a batching regression test.
@@ -131,7 +132,11 @@ class PipelineTests(unittest.TestCase):
                 self.assertFalse(stub.errors, stub.errors)
             finally:
                 stub.end_stream()
+                workers = tuple(connector._threads)
                 connector.stop()
+                from tests.behavior_support import join_workers
+                join_workers(workers)
+        self.assertFalse(stub.errors, stub.errors)
 
 
 if __name__ == '__main__':

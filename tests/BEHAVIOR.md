@@ -81,3 +81,42 @@ Linux binary format cannot generally resynchronize after arbitrary byte loss.
 The tests were authored against the upstream commit recorded in the initial
 snapshot and patch 0001. The current local production files were not available
 with contents, so review actual test results before establishing a baseline.
+
+## Patch 0003: lifecycle and test determinism
+
+No production changes. The loopback emulator now keeps rotation and shortcut
+monitor channels open and can send arbitrary bytes to each. Integration tests
+wait for both the emulator subscriptions and the connector's acknowledged
+monitor channels before sending events or intentionally disconnecting. This
+separates failure during initialization (tested with deterministic gates) from
+failure after a session starts. EOF/OSError during emulator channel closure
+is harmless; subscription bookkeeping is cleared even if close raises.
+
+Run `python3 -m tests.run_behavior` (or your existing local test-report script).
+The strict runner captures uncaught `threading.excepthook` exceptions, prints
+original tracebacks and exits unsuccessfully even if unittest would otherwise
+pass. Expected foreground assertions do not excuse a background exception.
+Tests still must join all workers; exceptions after process exit cannot be
+observed. Normal `unittest` remains supported but is not the strict gate.
+
+Additional expected-failure contracts (six):
+
+- Rotation monitor and shortcut monitor must contain SSH channel-open failures.
+- Pen reader must contain SSH channel-open failures.
+- An exec failure after opening a monitor channel must close that channel.
+- Shutdown during monitor startup must not retain a stale channel reference.
+- Reusing a stopped connector must not carry a partial evdev record into the
+  next session.
+
+Additional passing tests exercise simulator cleanup, strict-runner behavior,
+CLI signal/startup cleanup, malformed config, connection authentication
+selection, TCP daemon commands, socket failure, remote cleanup failures,
+reader/dispatcher diagnostics, and real SSH monitor messages. Fake transports
+and a fake clock test failure paths without hardware, delays, or external I/O.
+
+Expected total against the unchanged baseline: 92 tests, 71 ordinary passes,
+21 expected failures, no skips or unhandled background exceptions. These are
+expected results, not a claim of full integration verification on every host.
+Real SSH tests require Paramiko. The combined coverage percentage varies with
+Python/coverage versions and thread execution. Physical hardware, native OS
+input, deployed native daemon and GUI remain out of scope.
