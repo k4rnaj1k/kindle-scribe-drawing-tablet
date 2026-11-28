@@ -282,3 +282,28 @@ fixtures and benchmarks now construct the handler after discovery, just as
 TabletSession does; the benchmark oracle remains unchanged. Expected full
 suite: 152 tests, no expected failures. GUI runtime, native output, physical
 Kindle recovery, and bounded overload behavior remain outside this scope.
+
+## Patch 0010: Headless edge-path verification
+
+No production code changes. `test_behavior_edges.py` adds 29 tests of
+startup cancellation checkpoints, worker cancellation and channel ownership,
+TCP acquisition and terminal notifications, cancellation during publication,
+idle diagnostics, parser sync boundaries, optional backend capabilities, and
+CLI exit/reporting behavior. Native backend selection is tested with temporary
+fake modules, not by importing or invoking actual OS injection APIs. The
+entry-point help test restores the process GC setting. No test contacts a
+physical Kindle. All existing regression assertions and benchmark oracles
+remain unchanged.
+
+The scripted suite achieves 100% statement coverage and 375/382 branch
+outcomes (98.2%) on Python 3.13 / coverage.py 7.13.3. Coverage denominators
+can vary with interpreter version; full Mac suite expected: 181 tests.
+The remaining seven branch outcomes involve prepared startup (covered by
+real SSH fixtures on the Mac), no final control callback, unknown queue
+item types, cancellation between control dispatch checks, diagnostics with
+only non-pen events, successful socket ownership transfer (coverage may
+attribute the break differently), and missing pen_down on an unsupported
+backend. These are not all equivalent to missing behavioral guarantees;
+do not fabricate unsupported queue items or bless an incomplete backend
+merely to increase branch coverage. Physical hardware and native/GUI
+runtime testing remain separate.
