@@ -17,6 +17,7 @@ Or via the installed entry-point:
 """
 
 import logging
+from dataclasses import replace
 import queue
 import sys
 import threading
@@ -24,7 +25,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .config import Config, KindleConfig, TabletConfig
+from .config import Config, KindleConfig
 from .main import (
     CONFIG_PATH,
     create_session,
@@ -622,11 +623,8 @@ class KindleTabletApp(tk.Tk):
                 key_path=self._key_var.get().strip(),
                 stream_port=self._cfg.kindle.stream_port,
             ),
-            tablet=TabletConfig(
-                kindle_max_x=self._cfg.tablet.kindle_max_x,
-                kindle_max_y=self._cfg.tablet.kindle_max_y,
-                kindle_max_pressure=self._cfg.tablet.kindle_max_pressure,
-                kindle_max_tilt=self._cfg.tablet.kindle_max_tilt,
+            tablet=replace(
+                self._cfg.tablet,
                 screen_region=region,
                 pressure_curve=round(self._pressure_var.get(), 3),
                 enable_tilt=self._tilt_var.get(),

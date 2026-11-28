@@ -230,17 +230,14 @@ class HandlerBehaviorTests(unittest.TestCase):
         self.assertEqual([c.args for c in r.calls], [(i,) for i in [1,2,3,4,5,6,1]])
         self.assertEqual(names(r), ['shortcut'] * 7)
 
-    @unittest.expectedFailure
     def test_bug_pressure_is_bounded_above(self):
         h, _ = handler_for()
         self.assertLessEqual(h.map_pressure(8190), 1)
 
-    @unittest.expectedFailure
     def test_bug_tilt_is_bounded(self):
         h, _ = handler_for()
         self.assertTrue(all(-1 <= h.map_tilt(x) <= 1 for x in [-180, 180]))
 
-    @unittest.expectedFailure
     def test_bug_rotation_rotates_tilt_with_position(self):
         h, r = handler_for()
         h.on_control(ControlCode.CTRL_ROTATION, 90)
@@ -280,7 +277,6 @@ class ConfigBehaviorTests(unittest.TestCase):
         self.assertFalse(loaded.tablet.enable_tilt)
         self.assertEqual(loaded.pen_device, cfg.pen_device)
 
-    @unittest.expectedFailure
     def test_bug_pressure_floor_survives_config_roundtrip(self):
         cfg = config_for()
         cfg.tablet.pressure_floor = .23

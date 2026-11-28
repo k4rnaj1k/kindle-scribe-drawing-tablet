@@ -61,8 +61,8 @@ class TabletSession:
         if self._stop_requested.is_set():
             return False
         backend = self._backend_factory()
-        self.connector.prepare_streaming()
-        handler = self._handler_factory(self.config, backend)
+        capabilities = self.connector.prepare_streaming()
+        handler = self._handler_factory(self.config, backend, capabilities)
         self.connector.on_pen = handler.on_pen
         self.connector.on_control = handler.on_control
         self.connector.on_failure = self._failed

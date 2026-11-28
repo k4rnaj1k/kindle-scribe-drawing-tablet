@@ -215,13 +215,15 @@ def run_ssh(count, rate, delay=0):
     reports, expected = workload(count, rate or 120)
     sent = {}
     with KindleStub() as stub:
-        handler, receiver = handler_for(config_for(stub.port), delay=delay)
-        observation = Observation(handler)
-        c = KindleConnector(handler.config, observation.on_pen, handler.on_control)
+        cfg = config_for(stub.port)
+        c = KindleConnector(cfg)
         measured = MeasuredQueue(c)
         c._dispatch_queue = measured
         try:
             c.connect()
+            handler, receiver = handler_for(cfg, c.prepare_streaming(), delay=delay)
+            observation = Observation(handler)
+            c.on_pen, c.on_control = observation.on_pen, handler.on_control
             c.start_streaming()
             wait_for_session(stub, c)
             wall, cpu = time.monotonic(), time.process_time()

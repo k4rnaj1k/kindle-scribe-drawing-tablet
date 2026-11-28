@@ -146,10 +146,10 @@ def pen(**kwargs):
     return PenFrame(**{'in_range': True, **kwargs})
 
 
-def handler_for(cfg=None, **receiver_options):
+def handler_for(cfg=None, capabilities=None, **receiver_options):
     cfg = cfg or config_for()
     receiver = RecordingBackend(**receiver_options)
-    return TabletHandler(cfg, receiver), receiver
+    return TabletHandler(cfg, receiver, capabilities), receiver
 
 
 def names(receiver):

@@ -108,12 +108,13 @@ class PipelineTests(unittest.TestCase):
             config.kindle.password = PASSWORD
             config.mode = 'ssh'
             receiver = RecordingBackend()
-            handler = TabletHandler(config, receiver)
-            connector = KindleConnector(config, handler.on_pen, handler.on_control)
+            connector = KindleConnector(config)
             try:
                 connector.connect()
                 self.assertEqual(connector.auto_detect_pen_device(), DEVICE)
                 self.assertEqual(connector.read_device_caps(DEVICE)['pressure'], CAPS['18'])
+                handler = TabletHandler(config, receiver, connector.prepare_streaming())
+                connector.on_pen, connector.on_control = handler.on_pen, handler.on_control
                 connector.start_streaming()
                 from tests.behavior_support import wait_for_session
                 wait_for_session(stub, connector)

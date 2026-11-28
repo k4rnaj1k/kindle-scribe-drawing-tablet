@@ -8,9 +8,7 @@ and injects them as tablet input on the host machine.
 
 import argparse
 import gc
-import json
 import logging
-import math
 import signal
 import sys
 import threading
@@ -21,65 +19,15 @@ from pathlib import Path
 # is sufficient for cleanup.
 gc.disable()
 
-from .config import Config, KindleConfig, TabletConfig
+from .config import (Config, KindleConfig, TabletConfig, CONFIG_PATH,
+                     load_config, save_config, validate_tablet)
+from .calibration import Calibration, DeviceCapabilities
 from .connector import KindleConnector
 from .session import TabletSession
 from .events import ControlCode, PenFrame, SHORTCUT_UNDO, SHORTCUT_REDO, \
     SHORTCUT_BRUSH_SMALLER, SHORTCUT_BRUSH_BIGGER, SHORTCUT_SAVE, SHORTCUT_SLASH
 
 log = logging.getLogger("kindle_tablet")
-
-CONFIG_PATH = Path.home() / ".config" / "kindle-tablet" / "config.json"
-
-
-def load_config(path: Path) -> Config:
-    """Load config from JSON file, or return defaults."""
-    if not path.exists():
-        log.info("No config file found at %s, using defaults.", path)
-        return Config()
-
-    with open(path) as f:
-        data = json.load(f)
-
-    kindle = KindleConfig(**data.get("kindle", {}))
-    tablet = TabletConfig(**data.get("tablet", {}))
-    cfg = Config(
-        kindle=kindle,
-        tablet=tablet,
-        mode=data.get("mode", "ssh"),
-        pen_device=data.get("pen_device", ""),
-    )
-    return cfg
-
-
-def save_config(cfg: Config, path: Path) -> None:
-    """Save config to JSON file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = {
-        "kindle": {
-            "host": cfg.kindle.host,
-            "port": cfg.kindle.port,
-            "username": cfg.kindle.username,
-            "password": cfg.kindle.password,
-            "key_path": cfg.kindle.key_path,
-            "stream_port": cfg.kindle.stream_port,
-        },
-        "tablet": {
-            "kindle_max_x": cfg.tablet.kindle_max_x,
-            "kindle_max_y": cfg.tablet.kindle_max_y,
-            "kindle_max_pressure": cfg.tablet.kindle_max_pressure,
-            "kindle_max_tilt": cfg.tablet.kindle_max_tilt,
-            "screen_region": list(cfg.tablet.screen_region),
-            "pressure_curve": cfg.tablet.pressure_curve,
-            "enable_tilt": cfg.tablet.enable_tilt,
-        },
-        "mode": cfg.mode,
-        "pen_device": cfg.pen_device,
-    }
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-    log.info("Config saved to %s", path)
-
 
 def create_input_backend():
     """Create the platform-specific input backend."""
@@ -96,88 +44,36 @@ def create_input_backend():
 class TabletHandler:
     """Translates Kindle pen/touch events to host input."""
 
-    def __init__(self, config: Config, backend):
+    def __init__(self, config: Config, backend,
+                 capabilities: DeviceCapabilities | None = None):
         self.config = config
         self.backend = backend
         self._pen_was_touching = False
         self._pen_was_button1 = False
         self._pen_was_in_range = False
         self._last_position = (0.0, 0.0)
-        # Store original axis limits for rotation
-        self._original_max_x = config.tablet.kindle_max_x
-        self._original_max_y = config.tablet.kindle_max_y
-        self._rotation = 0  # 0 = portrait, 90 = landscape
+        self._capabilities = (capabilities if capabilities is not None
+                              else DeviceCapabilities.from_config(config.tablet))
+        self._rotation = 0
         self._compute_mapping()
 
     def _compute_mapping(self) -> None:
-        """Precompute aspect-ratio-preserving mapping parameters.
-
-        Maps the Kindle's full digitizer area to the host screen while
-        maintaining proportions (like Wacom 'force proportions' mode).
-        """
-        tc = self.config.tablet
-        kw = tc.kindle_max_x
-        kh = tc.kindle_max_y
-
-        # Screen region in pixels
-        rx, ry, rw, rh = tc.screen_region
-        region_x = rx * self.backend.screen_width
-        region_y = ry * self.backend.screen_height
-        region_w = rw * self.backend.screen_width
-        region_h = rh * self.backend.screen_height
-
-        kindle_aspect = kw / kh
-        region_aspect = region_w / region_h if region_h > 0 else 1.0
-
-        if kindle_aspect < region_aspect:
-            # Kindle is taller relative to width -- height fills region
-            mapped_h = region_h
-            mapped_w = region_h * kindle_aspect
-        else:
-            # Kindle is wider -- width fills region
-            mapped_w = region_w
-            mapped_h = region_w / kindle_aspect
-
-        self._map_offset_x = region_x + (region_w - mapped_w) / 2
-        self._map_offset_y = region_y + (region_h - mapped_h) / 2
-        self._map_scale_x = mapped_w / kw if kw > 0 else 1.0
-        self._map_scale_y = mapped_h / kh if kh > 0 else 1.0
-
+        self._calibration = Calibration.build(self.config.tablet, self._capabilities,
+                                              self.backend.screen_width, self.backend.screen_height,
+                                              self._rotation)
+        c = self._calibration
         log.info("Mapping: kindle %dx%d -> %.0fx%.0f px (offset %.0f,%.0f, scale %.4f)",
-                 kw, kh, mapped_w, mapped_h,
-                 self._map_offset_x, self._map_offset_y, self._map_scale_x)
+                 c.width, c.height, c.width * c.scale, c.height * c.scale,
+                 c.offset_x, c.offset_y, c.scale)
 
     def map_coords(self, kindle_x: int, kindle_y: int) -> tuple[float, float]:
-        """Map Kindle digitizer coordinates to host screen coordinates.
-
-        Uses aspect-ratio-preserving mapping so pen movement is uniform
-        in all directions (like a real drawing tablet).
-        Applies rotation transform when in landscape mode.
-        """
-        if self._rotation == 90:
-            # 90° CW: new_x = y, new_y = max_x - x (same as old daemon transform)
-            kindle_x, kindle_y = kindle_y, self._original_max_x - kindle_x
-
-        x = self._map_offset_x + kindle_x * self._map_scale_x
-        y = self._map_offset_y + kindle_y * self._map_scale_y
-        return x, y
+        return self._calibration.map_coords(kindle_x, kindle_y)
 
     def map_pressure(self, raw_pressure: int, touching: bool = False) -> float:
-        """Map raw pressure to 0.0-1.0 with curve applied.
-
-        When touching, clamps to a minimum floor so Krita registers the stroke.
-        """
-        tc = self.config.tablet
-        normalized = raw_pressure / tc.kindle_max_pressure
-        pressure = math.pow(max(normalized, 0.0), tc.pressure_curve)
-        if touching and pressure < tc.pressure_floor:
-            pressure = tc.pressure_floor
-        return pressure
+        return self._calibration.map_pressure(raw_pressure, touching)
 
     def map_tilt(self, raw_tilt: int) -> float:
-        """Map raw tilt to -1.0 to 1.0."""
-        tc = self.config.tablet
-        return raw_tilt / tc.kindle_max_tilt
+        return self._calibration.map_tilt(raw_tilt)
 
     def on_pen(self, pen: PenFrame) -> None:
         """Handle a pen state update."""
@@ -199,8 +95,7 @@ class TabletHandler:
         self._pen_was_in_range = True
         x, y = self._last_position
         pressure = self.map_pressure(pen.pressure, touching=pen.touching)
-        tilt_x = self.map_tilt(pen.tilt_x) if self.config.tablet.enable_tilt else 0.0
-        tilt_y = self.map_tilt(pen.tilt_y) if self.config.tablet.enable_tilt else 0.0
+        tilt_x, tilt_y = self._calibration.map_tilt_pair(pen.tilt_x, pen.tilt_y)
         eraser = pen.eraser
 
         # Handle stylus button (right-click)
@@ -226,20 +121,10 @@ class TabletHandler:
     def on_control(self, code: int, value: int) -> None:
         """Handle a control message (rotation change, shortcut, etc.) from tablet-ui."""
         if code == ControlCode.CTRL_ROTATION:
+            if value not in (0, 90):
+                log.warning("Ignoring unsupported rotation: %s", value)
+                return
             self._rotation = value
-            tc = self.config.tablet
-            if value == 90:
-                # Landscape: swap effective dimensions for aspect ratio mapping
-                tc.kindle_max_x = self._original_max_y
-                tc.kindle_max_y = self._original_max_x
-                log.info("Rotation: landscape (effective %dx%d)",
-                         tc.kindle_max_x, tc.kindle_max_y)
-            else:
-                # Portrait: restore original
-                tc.kindle_max_x = self._original_max_x
-                tc.kindle_max_y = self._original_max_y
-                log.info("Rotation: portrait (effective %dx%d)",
-                         tc.kindle_max_x, tc.kindle_max_y)
             self._compute_mapping()
         elif code == ControlCode.CTRL_SHORTCUT:
             shortcut_names = {
@@ -383,6 +268,11 @@ def main() -> None:
     if args.pressure_curve is not None:
         cfg.tablet.pressure_curve = args.pressure_curve
 
+    try:
+        validate_tablet(cfg.tablet)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if args.save_config:
         save_config(cfg, args.config)
 
@@ -414,7 +304,7 @@ def main() -> None:
     try:
         if session.start():
             print("\n  Kindle Tablet active!")
-            print(f"  Mode: {cfg.mode} | Pen: {cfg.pen_device}")
+            print(f"  Mode: {cfg.mode} | Pen: {session.connector.pen_device}")
             print("  Press Ctrl+C to stop.\n")
             if args.save_config:
                 save_config(cfg, args.config)

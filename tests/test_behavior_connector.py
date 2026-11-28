@@ -35,19 +35,21 @@ class ReaderBehaviorTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     fn()
 
-    def test_capability_discovery_updates_config(self):
+    def test_capability_discovery_keeps_preferences_and_preserves_ranges(self):
         c = KindleConnector(config_for())
+        expected = vars(c.config.tablet).copy()
         c._ssh = ScriptedSSH(responses=[b'00:10:8000\n01:20:12000\n18:0:2047\n1a:-45:45\n'])
-        c.update_config_from_device(DEVICE)
-        tc = c.config.tablet
-        self.assertEqual((tc.kindle_max_x, tc.kindle_max_y, tc.kindle_max_pressure),
-                         (8000, 12000, 2047))
+        caps = c.discover_capabilities(DEVICE)
+        self.assertEqual((caps.x, caps.y, caps.pressure, caps.tilt_x, caps.tilt_y),
+                         ((10, 8000), (20, 12000), (0, 2047), (-45, 45), (-90, 90)))
+        self.assertEqual(vars(c.config.tablet), expected)
 
     def test_capability_failure_keeps_defaults(self):
+        from kindle_tablet.calibration import DeviceCapabilities
         c = KindleConnector(config_for())
         expected = vars(c.config.tablet).copy()
         c._ssh = ScriptedSSH(responses=[OSError('simulated device error')])
-        c.update_config_from_device(DEVICE)
+        self.assertEqual(c.discover_capabilities(DEVICE), DeviceCapabilities.from_config(c.config.tablet))
         self.assertEqual(vars(c.config.tablet), expected)
 
     def test_report_per_read_preserves_snapshots(self):

@@ -14,6 +14,7 @@ from typing import Callable
 import paramiko
 
 from .config import Config
+from .calibration import DeviceCapabilities
 from .events import ControlCode, EventParser
 from .dispatch import same_idle_hover
 
@@ -63,6 +64,8 @@ class KindleConnector:
         self._cancel = threading.Event()
         self._cancel.set()
         self._prepared = False
+        self.pen_device = ""
+        self.capabilities = None
         self.parser = EventParser(arch_bits=32)
         self._dispatch_queue: queue.Queue = queue.Queue()
         # Readiness is a notification, not a transfer of resource ownership.
@@ -232,38 +235,25 @@ class KindleConnector:
                 log.info("  %s: min=%s max=%s", name, min_val, max_val)
         return caps
 
-    def update_config_from_device(self, device_path: str) -> None:
-        """Read device capabilities and update config accordingly."""
+    def discover_capabilities(self, device_path: str) -> DeviceCapabilities:
+        """Discover hardware ranges without modifying persisted preferences."""
         try:
-            caps = self.read_device_caps(device_path)
-            tc = self.config.tablet
-            if "x" in caps:
-                tc.kindle_max_x = caps["x"][1]
-            if "y" in caps:
-                tc.kindle_max_y = caps["y"][1]
-            if "pressure" in caps:
-                tc.kindle_max_pressure = caps["pressure"][1]
-            log.info("Updated config from device caps: max_x=%d, max_y=%d, max_pressure=%d",
-                     tc.kindle_max_x, tc.kindle_max_y, tc.kindle_max_pressure)
-        except Exception as e:
-            log.warning("Could not read device caps, using defaults: %s", e)
+            reported = self.read_device_caps(device_path)
+        except Exception as exc:
+            log.warning("Could not read device caps, using configured fallback: %s", exc)
+            reported = None
+        return DeviceCapabilities.from_config(self.config.tablet, reported)
 
-    def prepare_streaming(self) -> None:
+    def prepare_streaming(self) -> DeviceCapabilities:
         """Discover capabilities before the output owner starts consuming input."""
         if not self._ssh:
             raise RuntimeError("Not connected")
-
         if self._threads or self._running:
             raise RuntimeError("Stop the previous stream before starting")
-
-        # Auto-detect devices if not configured
-        if not self.config.pen_device:
-            self.config.pen_device = self.auto_detect_pen_device()
-
-        # Read device capabilities
-        self.update_config_from_device(self.config.pen_device)
-
+        self.pen_device = self.config.pen_device or self.auto_detect_pen_device()
+        self.capabilities = self.discover_capabilities(self.pen_device)
         self._prepared = True
+        return self.capabilities
 
     def start_streaming(self) -> None:
         """Start streaming input events from the Kindle."""
@@ -286,7 +276,7 @@ class KindleConnector:
 
     def _start_ssh_streaming(self) -> None:
         """Stream events from the Kindle over SSH using raw cat."""
-        pen_device = self.config.pen_device
+        pen_device = self.pen_device
 
         t = threading.Thread(target=self._ssh_read_loop, args=(pen_device, "pen"),
                              daemon=True, name="pen-reader")
@@ -615,7 +605,7 @@ class KindleConnector:
     def _start_tcp_streaming(self) -> None:
         """Connect to the tablet-daemon running on the Kindle via TCP."""
         stream_port = self.config.kindle.stream_port
-        pen_device = self.config.pen_device
+        pen_device = self.pen_device
 
         # Start the daemon only if it is not already running (e.g. launched by
         # tablet-mode.sh).  Always log to /tmp/tablet-daemon.log so errors are

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from kindle_tablet.connector import KindleConnector
+from kindle_tablet.calibration import DeviceCapabilities
 from kindle_tablet.events import ControlCode
 from kindle_tablet.main import TabletHandler
 from kindle_tablet.session import TabletSession
@@ -23,6 +24,7 @@ class SessionOwnershipTests(unittest.TestCase):
         for name in ('connect', 'prepare_streaming', 'start_streaming',
                      'request_stop', 'stop'):
             getattr(c, name).side_effect = lambda name=name: order.append(name)
+        c.prepare_streaming.side_effect = lambda: (order.append("prepare_streaming") or DeviceCapabilities.from_config(cfg.tablet))
         setup = Mock(side_effect=lambda _: order.append('setup'))
         restore = Mock(side_effect=lambda _: order.append('restore'))
         session = TabletSession(cfg, c, lambda: backend, TabletHandler,
@@ -129,14 +131,14 @@ class SessionOwnershipTests(unittest.TestCase):
     def test_capabilities_precede_handler_and_callbacks_precede_workers(self):
         session, c, backend, _, _, _ = self.make_session(clear=False)
         def prepare():
-            session.config.tablet.kindle_max_x = 1000
-            session.config.tablet.kindle_max_y = 2000
+            return DeviceCapabilities.from_config(session.config.tablet, {"x": (0, 1000), "y": (0, 2000)})
         c.prepare_streaming.side_effect = prepare
         def start():
             c.on_pen(pen(x=1000, y=2000))
         c.start_streaming.side_effect = start
         self.assertTrue(session.start())
         self.assertEqual(backend.calls[0].args[:2], (1230.0, 1080.0))
+        self.assertEqual(session.config.tablet.kindle_max_x, 15725)
         session.close()
 
 

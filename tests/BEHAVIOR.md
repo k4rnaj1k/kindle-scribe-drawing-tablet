@@ -238,3 +238,47 @@ The original five remaining Class III expected-failure decorators are removed.
 The expanded tests cover ownership, explicit cancellation, failures, state
 isolation and actual loopback SSH disconnect handling. Full strict suite expected:
 141 tests, 137 ordinary passes and 4 expected failures (Classes IV and V).
+
+
+## Patch 0009: Classes IV and V — persistence and calibration
+
+`config.py` owns load/save, with the old import names still available in
+`main.py`. JSON keys/defaults remain compatible; serialization uses the
+complete dataclass tree, including pressure_floor. Screen regions load as
+four-value tuples. Invalid calibration settings are rejected before use or
+save. A same-directory temporary file and atomic replacement protect the
+previous file on write failure (not a power-loss durability guarantee).
+The GUI updates the existing tablet settings instead of reconstructing a
+partial subset. Credentials remain in the existing JSON format; this is
+not a credential-storage or authentication redesign.
+
+`DeviceCapabilities` holds immutable discovered min/max ranges. The legacy
+configured maxima are fallback values, not updated by discovery or rotation.
+Missing/invalid ranges use the configured defaults independently. The
+connector's selected event device and discovered ranges are session-local;
+empty configured pen_device triggers discovery on each session. Explicit
+configured device paths remain honored. `prepare_streaming()` returns the
+capabilities for handler construction; low-level users should prepare before
+creating the handler and calling start_streaming. The old mutating
+update_config_from_device method is replaced by discover_capabilities.
+
+`Calibration` computes a centered aspect-preserving screen rectangle from
+axis spans, clamps position and pressure, applies the pressure curve and
+contact-only floor, and normalizes each signed tilt axis with its own
+negative/positive extent. Landscape transforms positions as (y, width-x)
+and tilt vectors as (ty, -tx) in normalized coordinates. Rotation changes
+only the handler's runtime calibration; unknown rotations are ignored.
+The vector convention is internally consistent but still requires physical
+Scribe and native backend verification. Only existing 0/90 orientations
+are supported. Old settings that were already overwritten by legacy code
+cannot be automatically reconstructed; successful discovery supersedes them.
+
+All four remaining original expected-failure decorators are removed without
+changing their assertions. Eleven additional tests cover full configuration
+roundtrip, legacy defaults, atomic replacement failure, invalid settings,
+non-zero axis origins, pressure/tilt limits, independent capability fallback,
+rotation persistence, display geometry and reconnect discovery. Real SSH
+fixtures and benchmarks now construct the handler after discovery, just as
+TabletSession does; the benchmark oracle remains unchanged. Expected full
+suite: 152 tests, no expected failures. GUI runtime, native output, physical
+Kindle recovery, and bounded overload behavior remain outside this scope.

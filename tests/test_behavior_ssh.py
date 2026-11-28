@@ -12,10 +12,11 @@ from tests.kindle_stub import Digitizer, KindleStub
 def session():
     with KindleStub() as stub:
         cfg = config_for(stub.port)
-        handler, receiver = handler_for(cfg)
-        connector = KindleConnector(cfg, handler.on_pen, handler.on_control)
+        connector = KindleConnector(cfg)
         try:
             connector.connect()
+            handler, receiver = handler_for(cfg, connector.prepare_streaming())
+            connector.on_pen, connector.on_control = handler.on_pen, handler.on_control
             connector.start_streaming()
             wait_for_session(stub, connector)
             yield stub, receiver, connector
@@ -59,18 +60,25 @@ class SSHBehaviorTests(unittest.TestCase):
         with session() as (stub, r, c):
             stub.send_monitor('rotation', b'9')
             stub.send_monitor('rotation', b'0\n')
-            # Rotation now shares the dispatch queue with pen and shortcut
-            # events. Wait for the observed mapping change before sending shortcuts.
+            # A shortcut after a rotation on a separate SSH channel is not a
+            # source-order barrier. First wait for the handler's rotation
+            # acknowledgement, then verify the actual mapped backend position.
             import time
+            handler = c.on_pen.__self__
             deadline = time.monotonic() + 5
-            while c.config.tablet.kindle_max_x != 20966:
+            while handler._calibration.rotation != 90:
                 if time.monotonic() >= deadline:
                     raise RuntimeError('rotation was not processed')
                 time.sleep(.001)
+            stub.send(Digitizer().report(in_range=True, x=0, y=0))
+            r.wait_for_count(1)
+            self.assertEqual(r.calls[0].args[:2], handler.map_coords(0, 0))
+            self.assertAlmostEqual(r.calls[0].args[1], 1080)
+            self.assertEqual(c.config.tablet.kindle_max_x, 15725)
             stub.send_monitor('shortcut', b'1\n2\n')
-            r.wait_for_count(2)
-            self.assertEqual([call.args for call in r.calls], [(1,), (2,)])
-            self.assertEqual(names(r), ['shortcut', 'shortcut'])
+            r.wait_for_count(3)
+            self.assertEqual([call.args for call in r.calls[1:]], [(1,), (2,)])
+            self.assertEqual(names(r), ['move', 'shortcut', 'shortcut'])
 
     def test_burst_strokes_over_real_ssh_preserve_all_contact_samples(self):
         with session() as (stub, r, c):

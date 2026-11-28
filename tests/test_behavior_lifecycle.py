@@ -422,6 +422,8 @@ class CLIAdditionalTests(unittest.TestCase):
                  patch.object(cli.signal, 'signal', side_effect=lambda sig, fn: hooks.update({sig: fn})), \
                  patch('builtins.print'):
                 c = factory.return_value
+                from kindle_tablet.calibration import DeviceCapabilities
+                c.prepare_streaming.return_value = DeviceCapabilities.from_config(config_for().tablet)
                 def start():
                     order.append('start')
                     self.assertTrue(callable(c.on_pen))
