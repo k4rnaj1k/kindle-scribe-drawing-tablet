@@ -1,4 +1,5 @@
 """Actual loopback SSH integration, real production code, no native injection."""
+import struct
 import unittest
 from contextlib import contextmanager
 
@@ -58,8 +59,8 @@ class SSHBehaviorTests(unittest.TestCase):
         with session() as (stub, r, c):
             stub.send_monitor('rotation', b'9')
             stub.send_monitor('rotation', b'0\n')
-            # Rotation is a direct callback in the current implementation.
-            # Wait for the observed configuration change before sending shortcuts.
+            # Rotation now shares the dispatch queue with pen and shortcut
+            # events. Wait for the observed mapping change before sending shortcuts.
             import time
             deadline = time.monotonic() + 5
             while c.config.tablet.kindle_max_x != 20966:
@@ -70,6 +71,20 @@ class SSHBehaviorTests(unittest.TestCase):
             r.wait_for_count(2)
             self.assertEqual([call.args for call in r.calls], [(1,), (2,)])
             self.assertEqual(names(r), ['shortcut', 'shortcut'])
+
+    def test_burst_strokes_over_real_ssh_preserve_all_contact_samples(self):
+        with session() as (stub, r, c):
+            from tests.benchmark_pipeline import workload, expected_calls, call_signature
+            reports, expected = workload(240)
+            # An in-band shortcut is a terminal FIFO marker. Once received,
+            # all prior pen events must already have reached the same backend.
+            marker = struct.pack('<IIHHi', 0, 0, 0xff, 3, 5)
+            stub.send(b''.join(reports) + marker)
+            stub.end_stream()
+            join_workers([t for t in c._threads if t.name == 'pen-reader'])
+            r.wait_for_count(len(expected) + 1)
+            self.assertEqual([call_signature(call.name, call.args) for call in r.calls],
+                             expected_calls(expected) + [('shortcut', (5,))])
 
     def test_two_fresh_connections_do_not_share_pen_state(self):
         for _ in range(2):

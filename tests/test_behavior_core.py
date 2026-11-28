@@ -3,9 +3,10 @@ import random
 import struct
 import tempfile
 import unittest
+from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
 
-from kindle_tablet.events import EventParser, ControlCode
+from kindle_tablet.events import EventParser, ControlCode, PenFrame
 from tests.behavior_support import config_for, handler_for, names, pen
 from tests.kindle_stub import Digitizer, fragments
 from kindle_tablet.main import load_config, save_config
@@ -71,21 +72,23 @@ class ParserBehaviorTests(unittest.TestCase):
 
     def test_every_single_split_preserves_notification_count_and_final_state(self):
         raw = b''.join(Digitizer().stroke(steps=3))
-        # This asserts framing, not historical snapshots (a separate regression).
         expected = EventParser()
-        count = len(expected.feed(raw))
+        frames = expected.feed(raw)
+        count = len(frames)
         self.assertEqual(count, 7)
         for split in range(len(raw) + 1):
             with self.subTest(split=split):
                 parser = EventParser()
                 actual = parser.feed(raw[:split]) + parser.feed(raw[split:])
                 self.assertEqual(len(actual), count)
+                self.assertEqual(actual, frames)
                 self.assertEqual(state(parser), state(expected))
 
     def test_seeded_random_chunking_preserves_framing(self):
         raw = b''.join(Digitizer().stroke(steps=20))
         reference = EventParser()
-        count = len(reference.feed(raw))
+        frames = reference.feed(raw)
+        count = len(frames)
         rng = random.Random(271828)
         for trial in range(100):
             with self.subTest(trial=trial):
@@ -94,7 +97,37 @@ class ParserBehaviorTests(unittest.TestCase):
                 for chunk in fragments(raw, [rng.randint(1, 101) for _ in range(12)]):
                     actual.extend(parser.feed(chunk))
                 self.assertEqual(len(actual), count)
+                self.assertEqual(actual, frames)
                 self.assertEqual(state(parser), state(reference))
+
+    def test_batched_snapshots_capture_all_fields_and_are_immutable(self):
+        d, parser = Digitizer(), EventParser()
+        raw, expected = [], []
+        for changes in [dict(in_range=True, x=12, y=34, distance=9),
+                        dict(touching=True, pressure=321, distance=0,
+                             tilt_x=-18, tilt_y=22, button1=True, button2=True),
+                        dict(touching=False, pressure=0, eraser=True,
+                             button1=False, button2=False),
+                        dict(eraser=False, in_range=False)]:
+            raw.append(d.report(**changes))
+            expected.append(PenFrame(**{f.name: getattr(d.state, f.name)
+                                        for f in fields(PenFrame)}))
+        emitted = parser.feed(b''.join(raw))
+        self.assertEqual(emitted, [('pen', frame) for frame in expected])
+        with self.assertRaises(FrozenInstanceError):
+            emitted[0][1].x = 99
+        parser.feed(d.report(in_range=True, x=88))
+        self.assertEqual(emitted, [('pen', frame) for frame in expected])
+        self.assertIsNot(emitted[0][1], emitted[1][1])
+
+    def test_64_bit_batched_reports_and_interleaved_control(self):
+        parser = EventParser(arch_bits=64)
+        wire = b''.join(struct.pack('<QQHHi', 2**33, 999, kind, code, value)
+                        for kind, code, value in [(1, 0x140, 1), (3, 0, 42), (0, 0, 0),
+                                                   (0xff, 1, 90), (3, 0, 77), (0, 0, 0)])
+        self.assertEqual(parser.feed(wire), [('pen', PenFrame(x=42, in_range=True)),
+                                             ('control', 1, 90),
+                                             ('pen', PenFrame(x=77, in_range=True))])
 
     def test_truncated_record_is_buffered_until_complete(self):
         parser = EventParser()

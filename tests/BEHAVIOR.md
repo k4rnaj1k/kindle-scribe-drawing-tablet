@@ -120,3 +120,39 @@ expected results, not a claim of full integration verification on every host.
 Real SSH tests require Paramiko. The combined coverage percentage varies with
 Python/coverage versions and thread execution. Physical hardware, native OS
 input, deployed native daemon and GUI remain out of scope.
+
+
+## Patch 0005: Class I — immutable event publication
+
+`EventParser.feed(bytes)` now returns `("pen", PenFrame)` or
+`("control", code, value)` tuples, in wire order. `PenFrame` is frozen and
+contains only the eleven physical fields; mutable `parser.pen` remains the
+parser's internal accumulator. Both readers enqueue the returned tuples
+without looking at that accumulator. The TCP reader now forwards in-band
+controls just like SSH (the current native daemon streams raw evdev data).
+The callback's attributes are unchanged, but its value is now immutable.
+Tests assert the full historical sequence across every split, randomized
+fragmentation, both wire layouts, and the independent benchmark oracle.
+The two reader expected failures become normal regressions; dispatch and
+session lifetime behavior are deliberately unchanged.
+
+
+## Patch 0006: Class II — deterministic dispatch
+
+Every contact sample and control/state transition is delivered in local FIFO
+order. A one-item lookahead holds any non-coalescible event locally rather
+than requeueing it behind newer events. Only position-only, button-free,
+zero-pressure, in-range hover moves within the same tool/tilt/distance state
+may coalesce; the first frame of any new state is preserved. Lookahead is
+bounded to 64 dequeues per callback. Rotation monitors now enqueue control
+messages, eliminating their direct concurrent callback path. The order is
+local enqueue order, not a claim about source chronology across SSH channels.
+
+Five expected failures become normal regressions. Tests cover the barrier
+with concurrent producer-style enqueue, hover transitions and held buttons,
+rotation dispatch, full scripted benchmark output and real SSH bursts.
+Queue capacity, overload/shutdown policies, parser reset on reconnect and
+session ownership are intentionally deferred to Class III discussion. The
+queue remains unbounded; lossless delivery during overload can grow backlog
+and latency. Second-button edges reach the handler, but native second-button
+action is not implemented by this patch. No native backend/Kindle changes.

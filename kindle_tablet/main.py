@@ -23,7 +23,7 @@ gc.disable()
 
 from .config import Config, KindleConfig, TabletConfig
 from .connector import KindleConnector
-from .events import ControlCode, PenState, SHORTCUT_UNDO, SHORTCUT_REDO, \
+from .events import ControlCode, PenFrame, SHORTCUT_UNDO, SHORTCUT_REDO, \
     SHORTCUT_BRUSH_SMALLER, SHORTCUT_BRUSH_BIGGER, SHORTCUT_SAVE, SHORTCUT_SLASH
 
 log = logging.getLogger("kindle_tablet")
@@ -176,7 +176,7 @@ class TabletHandler:
         tc = self.config.tablet
         return raw_tilt / tc.kindle_max_tilt
 
-    def on_pen(self, pen: PenState) -> None:
+    def on_pen(self, pen: PenFrame) -> None:
         """Handle a pen state update."""
         if not pen.in_range:
             # Pen left proximity entirely - send leave so macOS clears the device

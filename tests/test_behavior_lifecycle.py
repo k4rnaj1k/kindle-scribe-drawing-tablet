@@ -331,6 +331,8 @@ class ConnectorAdditionalTests(unittest.TestCase):
         c._ssh = ScriptedSSH(ScriptedChannel([b'90\n0\n']), [b'90\n'])
         c._running = True
         c._rotation_monitor_loop()
+        from tests.behavior_support import drain
+        drain(c)
         self.assertEqual(values, [90, 0])
         c.stop()
 

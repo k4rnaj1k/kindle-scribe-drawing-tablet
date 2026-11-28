@@ -75,7 +75,6 @@ class ReaderBehaviorTests(unittest.TestCase):
         c = run_reader([control[:9], control[9:]])
         self.assertEqual(queued(c), [('control', 3, 5)])
 
-    @unittest.expectedFailure
     def test_bug_batched_reads_preserve_each_pen_state(self):
         d = Digitizer()
         reports = [d.report(in_range=True, x=10), d.report(touching=True, pressure=400),
@@ -92,6 +91,15 @@ class ReaderBehaviorTests(unittest.TestCase):
     def test_bug_reader_disconnect_notifies_consumer(self):
         c = run_reader([Digitizer().report(in_range=True, x=10)])
         self.assertIn(('control', ControlCode.CTRL_DISCONNECT, 0), queued(c))
+
+    def test_interleaved_control_preserves_wire_order(self):
+        d = Digitizer()
+        payload = (d.report(in_range=True, x=10) + struct.pack('<IIHHi', 0, 0, 0xff, 1, 90)
+                   + d.report(x=20))
+        items = queued(run_reader([payload]))
+        self.assertEqual([i[0] for i in items], ['pen', 'control', 'pen'])
+        self.assertEqual(items[1], ('control', 1, 90))
+        self.assertEqual(signatures(items), [(10, False, True, 0), (20, False, True, 0)])
 
 
 class DispatchBehaviorTests(unittest.TestCase):
@@ -112,33 +120,30 @@ class DispatchBehaviorTests(unittest.TestCase):
     def test_hover_coalescing_keeps_latest_position(self):
         frames = [pen(x=x) for x in range(1, 20)]
         result = self.dispatch([('pen', p) for p in frames])
-        # Both no coalescing and safe coalescing are acceptable.
         actual = [p.x for _, p in result]
+        self.assertEqual(actual[0], 1)  # proximity entry
         self.assertEqual(actual[-1], 19)
         self.assertEqual(actual, sorted(set(actual)))
+        self.assertLess(len(actual), len(frames))
 
     def test_two_distinct_transitions_keep_order(self):
         items = [('pen', pen()), ('pen', pen(touching=True, pressure=400))]
         self.assertEqual(self.dispatch(items), items)
 
-    @unittest.expectedFailure
     def test_bug_backlog_preserves_contact_transitions_in_fifo_order(self):
         items = [('pen', pen(x=i, touching=touch, pressure=500 if touch else 0))
                  for i, touch in enumerate([False, True, False, True, False], 1)]
         self.assertEqual(self.dispatch(items), items)
 
-    @unittest.expectedFailure
     def test_bug_control_cannot_move_behind_later_pen_events(self):
         items = [('pen', pen(x=10)), ('control', 1, 90),
                  ('pen', pen(x=20, touching=True, pressure=100))]
         self.assertEqual(self.dispatch(items), items)
 
-    @unittest.expectedFailure
     def test_bug_second_button_edges_survive_coalescing(self):
         items = [('pen', pen(button2=True)), ('pen', pen(button2=False))]
         self.assertEqual(self.dispatch(items), items)
 
-    @unittest.expectedFailure
     def test_bug_contact_geometry_survives_backlog(self):
         # Contract: preserve contact samples by default, rather than silently
         # simplifying a path. A future explicit lossy mode can be separate.
@@ -146,7 +151,6 @@ class DispatchBehaviorTests(unittest.TestCase):
                  for i in range(1, 9)]
         self.assertEqual(self.dispatch(items), items)
 
-    @unittest.expectedFailure
     def test_bug_burst_stroke_reaches_recording_backend(self):
         handler, receiver = handler_for()
         c = KindleConnector(handler.config, handler.on_pen, handler.on_control)
@@ -154,6 +158,67 @@ class DispatchBehaviorTests(unittest.TestCase):
         drain(c)
         self.assertEqual(names(receiver), ['move', 'pen_down', 'move', 'move',
                                            'pen_up', 'pen_leave'])
+
+    def test_first_hover_after_release_and_proximity_entry_preserved(self):
+        items = [('pen', pen(x=1, touching=True, pressure=400)),
+                 ('pen', pen(x=2)), ('pen', pen(x=3)), ('pen', pen(x=4)),
+                 ('pen', pen(x=5, in_range=False)),
+                 ('pen', pen(x=6)), ('pen', pen(x=7)), ('pen', pen(x=8))]
+        result = self.dispatch(items)
+        self.assertEqual([p.x for _, p in result], [1, 2, 4, 5, 6, 8])
+        h, r = handler_for()
+        for _, frame in result:
+            h.on_pen(frame)
+        self.assertEqual(names(r), ['pen_down', 'pen_up', 'move', 'pen_leave', 'move', 'move'])
+
+    def test_hover_coalescing_never_crosses_control_barrier(self):
+        items = [('pen', pen(x=i)) for i in (1, 2, 3)]
+        items += [('control', 1, 90)] + [('pen', pen(x=i)) for i in (4, 5, 6)]
+        self.assertEqual(self.dispatch(items), [items[i] for i in (0, 2, 3, 4, 6)])
+
+    def test_hover_does_not_coalesce_directional_or_button_changes(self):
+        # Each pair differs in a physical field other than position or has a
+        # held button; such frames are deliberately not interchangeable.
+        frames = [pen(x=1), pen(x=2, tilt_x=1), pen(x=3, tilt_y=1),
+                  pen(x=4, distance=2), pen(x=5, eraser=True),
+                  pen(x=6, button1=True), pen(x=7, button1=True),
+                  pen(x=8, button2=True), pen(x=9, button2=True),
+                  pen(x=10, pressure=20), pen(x=11, in_range=False),
+                  pen(x=12, in_range=False)]
+        items = [('pen', p) for p in frames]
+        self.assertEqual(self.dispatch(items), items)
+
+    def test_hover_lookahead_preserves_every_kind_of_state_barrier(self):
+        for changed in (dict(touching=True, pressure=500), dict(in_range=False),
+                        dict(button1=True), dict(button2=True), dict(eraser=True),
+                        dict(pressure=25), dict(tilt_x=1), dict(tilt_y=-1),
+                        dict(distance=1)):
+            with self.subTest(changed=changed):
+                items = [('pen', pen(x=i)) for i in (1, 2, 3)]
+                items += [('pen', pen(x=4, **changed)), ('pen', pen(x=5))]
+                self.assertEqual(self.dispatch(items), [items[i] for i in (0, 2, 3, 4)])
+
+    def test_pending_barrier_stays_ahead_of_callback_enqueues(self):
+        delivered = []
+        def callback(frame):
+            delivered.append(('pen', frame))
+            if frame.x == 3:
+                c._dispatch_queue.put(('pen', pen(x=5, touching=True, pressure=600)))
+        c = KindleConnector(config_for(), callback,
+                            lambda code, value: delivered.append(('control', code, value)))
+        for item in [('pen', pen(x=1)), ('pen', pen(x=2)), ('pen', pen(x=3)),
+                     ('control', 1, 90), ('pen', pen(x=4, touching=True, pressure=500))]:
+            c._dispatch_queue.put(item)
+        drain(c)
+        self.assertEqual([(i[0], i[1].x if i[0] == 'pen' else i[2]) for i in delivered],
+                         [('pen', 1), ('pen', 3), ('control', 90), ('pen', 4), ('pen', 5)])
+
+    def test_large_hover_backlog_has_bounded_work_per_callback(self):
+        frames = [('pen', pen(x=x)) for x in range(1, 202)]
+        result = self.dispatch(frames)
+        xs = [frame.x for _, frame in result]
+        self.assertEqual((xs[0], xs[-1]), (1, 201))
+        self.assertTrue(all(0 < b-a <= 65 for a, b in zip(xs, xs[1:])))
 
 
 class MonitorBehaviorTests(unittest.TestCase):
@@ -165,7 +230,23 @@ class MonitorBehaviorTests(unittest.TestCase):
         c._running = True
         c._rotation_monitor_loop()
         self.assertTrue(channel.closed)
+        self.assertEqual(values, [])  # only dispatcher may call the consumer
+        drain(c)
         self.assertEqual(values, [(ControlCode.CTRL_ROTATION, i) for i in [0, 90, 0]])
+
+    def test_rotation_monitor_joins_ordered_pen_and_control_stream(self):
+        result = []
+        c = KindleConnector(config_for(), lambda p: result.append(('pen', p.x)),
+                            lambda code, value: result.append(('control', code, value)))
+        c._dispatch_queue.put(('pen', pen(x=10)))
+        c._ssh = ScriptedSSH(ScriptedChannel([b'90\n']), [b'0\n'])
+        c._running = True
+        c._rotation_monitor_loop()
+        c._dispatch_queue.put(('pen', pen(x=20, touching=True, pressure=400)))
+        self.assertEqual(result, [])
+        drain(c)
+        self.assertEqual(result, [('pen', 10), ('control', 1, 0),
+                                  ('control', 1, 90), ('pen', 20)])
 
     def test_shortcuts_fragmented_and_repeated(self):
         c = KindleConnector(config_for())
@@ -235,7 +316,6 @@ class TcpReaderBehaviorTests(unittest.TestCase):
         self.assertTrue(all(s.closed for s in sockets))
         self.assertEqual(queued(c), [])
 
-    @unittest.expectedFailure
     def test_bug_tcp_batched_reports_preserve_each_state(self):
         c = KindleConnector(config_for())
         d = Digitizer()
@@ -250,3 +330,18 @@ class TcpReaderBehaviorTests(unittest.TestCase):
         self.assertEqual(signatures(queued(c)), [(10, False, True, 0),
                                                  (10, True, True, 500),
                                                  (10, False, True, 0)])
+
+
+    def test_tcp_interleaved_control_preserves_wire_order(self):
+        c = KindleConnector(config_for())
+        d = Digitizer()
+        payload = (d.report(in_range=True, x=10) + struct.pack('<IIHHi', 0, 0, 0xff, 1, 90)
+                   + d.report(x=20))
+        sock = ScriptedSocket(list(fragments(payload, (7, 113, 3))))
+        c._running = True
+        with patch('kindle_tablet.connector.socket.socket', return_value=sock):
+            c._tcp_read_loop()
+        items = queued(c)
+        self.assertEqual([i[0] for i in items], ['pen', 'control', 'pen'])
+        self.assertEqual(items[1], ('control', 1, 90))
+        self.assertEqual(signatures(items), [(10, False, True, 0), (20, False, True, 0)])

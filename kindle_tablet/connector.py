@@ -2,7 +2,6 @@ from __future__ import annotations
 
 """Kindle connection manager - SSH and TCP streaming modes."""
 
-import copy
 import logging
 import queue
 import socket
@@ -15,6 +14,7 @@ import paramiko
 
 from .config import Config
 from .events import EventParser
+from .dispatch import same_idle_hover
 
 log = logging.getLogger(__name__)
 
@@ -250,12 +250,8 @@ class KindleConnector:
                     max_recv_bytes = 0
                     recvs = 0
 
-                events = parser.feed(data)
-                for ev in events:
-                    if isinstance(ev, tuple) and ev[0] == "control":
-                        self._dispatch_queue.put(("control", ev[1], ev[2]))
-                    elif ev == "pen":
-                        self._dispatch_queue.put(("pen", copy.copy(parser.pen)))
+                for event in parser.feed(data):
+                    self._dispatch_queue.put(event)
         except Exception as e:
             if self._running:
                 log.error("Error reading %s: %s", device_type, e)
@@ -266,10 +262,10 @@ class KindleConnector:
         """Dispatch queued events to callbacks, coalescing redundant move events.
 
         Runs in its own thread so HID writes never block the reader thread.
-        Consecutive pen events with the same transition state (in_range/touching/
-        buttons unchanged) are collapsed to the latest position, preventing the
-        freeze-then-burst behaviour caused by SSH buffers filling up while the
-        HID write was slow.
+        Preserve every contact sample and state/control transition. Only
+        consecutive position-only idle hover moves may be collapsed, and never
+        the first frame of a new hover state. A dequeued barrier is kept locally
+        instead of being put back at the tail of the queue.
         """
         # Diagnostics: track max queue depth, slow HID writes, and gaps between
         # dispatched events. Log a summary once per second.
@@ -281,10 +277,15 @@ class KindleConnector:
         dispatched = 0
         last_dispatch_time = 0.0
         max_gap_ms = 0.0
+        pending = None
+        previous_pen = None
 
         while self._running:
             try:
-                item = self._dispatch_queue.get(timeout=0.1)
+                if pending is None:
+                    item = self._dispatch_queue.get(timeout=0.1)
+                else:
+                    item, pending = pending, None
             except queue.Empty:
                 now = time.monotonic()
                 if now - last_report >= 1.0:
@@ -311,25 +312,25 @@ class KindleConnector:
 
             if ev_type == "pen":
                 pen_state = item[1]
-                # Coalesce trailing move events: keep draining the queue while the
-                # next item is also a pen event with the same transition state.
-                while True:
-                    try:
-                        next_item = self._dispatch_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if (next_item[0] == "pen"
-                            and next_item[1].touching == pen_state.touching
-                            and next_item[1].in_range == pen_state.in_range
-                            and next_item[1].button1 == pen_state.button1
-                            and next_item[1].eraser == pen_state.eraser):
-                        # Pure move/pressure update — drop the older one
-                        pen_state = next_item[1]
-                        coalesced += 1
-                    else:
-                        # State transition or different event type — put it back
-                        self._dispatch_queue.put(next_item)
-                        break
+                # Never merge across an edge. Preserve the first frame after
+                # a control or pen-state transition as well as all contact.
+                if same_idle_hover(previous_pen, pen_state):
+                    # Bound work per callback even with a continuous producer.
+                    for _ in range(64):
+                        try:
+                            next_item = self._dispatch_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if (next_item[0] == "pen"
+                                and same_idle_hover(pen_state, next_item[1])):
+                            pen_state = next_item[1]
+                            coalesced += 1
+                        else:
+                            # Preserve the original dequeue order, including
+                            # a barrier followed by concurrently enqueued input.
+                            pending = next_item
+                            break
+                previous_pen = pen_state
                 if self.on_pen:
                     t0 = time.monotonic()
                     self.on_pen(pen_state)
@@ -346,6 +347,7 @@ class KindleConnector:
                     last_dispatch_time = t0
 
             elif ev_type == "control":
+                previous_pen = None
                 if self.on_control:
                     self.on_control(item[1], item[2])
 
@@ -389,9 +391,7 @@ class KindleConnector:
             if initial:
                 try:
                     last_value = int(initial)
-                    if self.on_control:
-                        from .events import ControlCode
-                        self.on_control(ControlCode.CTRL_ROTATION, last_value)
+                    self._dispatch_queue.put(("control", ControlCode.CTRL_ROTATION, last_value))
                 except ValueError:
                     pass
         except Exception:
@@ -423,8 +423,7 @@ class KindleConnector:
                         if angle != last_value:
                             last_value = angle
                             log.info("Rotation file changed: %d", angle)
-                            if self.on_control:
-                                self.on_control(ControlCode.CTRL_ROTATION, angle)
+                            self._dispatch_queue.put(("control", ControlCode.CTRL_ROTATION, angle))
                     except ValueError:
                         pass
         except Exception as e:
@@ -561,10 +560,8 @@ class KindleConnector:
                     max_recv_bytes = 0
                     recvs = 0
 
-                events = parser.feed(data)
-                for ev in events:
-                    if ev == "pen":
-                        self._dispatch_queue.put(("pen", copy.copy(parser.pen)))
+                for event in parser.feed(data):
+                    self._dispatch_queue.put(event)
         except Exception as e:
             if self._running:
                 log.error("TCP read error: %s", e)

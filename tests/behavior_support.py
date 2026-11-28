@@ -11,7 +11,7 @@ from tests.recording_backend import RecordingBackend
 # Import the real entry point without leaving its global GC side effect active.
 from kindle_tablet.config import Config
 from kindle_tablet.connector import KindleConnector
-from kindle_tablet.events import PenState
+from kindle_tablet.events import PenFrame
 
 _was_enabled = gc.isenabled()
 try:
@@ -140,7 +140,7 @@ def run_reader(chunks, connector=None):
 
 
 def pen(**kwargs):
-    return PenState(**{'in_range': True, **kwargs})
+    return PenFrame(**{'in_range': True, **kwargs})
 
 
 def handler_for(cfg=None, **receiver_options):

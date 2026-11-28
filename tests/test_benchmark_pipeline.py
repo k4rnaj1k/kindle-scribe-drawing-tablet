@@ -50,6 +50,28 @@ class BenchmarkInstrumentTests(unittest.TestCase):
         self.assertEqual(result['frames']['matching'] + result['frames']['extra'],
                          result['frames']['observed'])
 
+    def test_reader_fidelity_independent_of_chunking(self):
+        for mode in ('report', 'fragmented', 'burst'):
+            with self.subTest(mode=mode):
+                reader = run_scripted(240, mode)['reader']
+                self.assertTrue(reader['exact_order'])
+                self.assertEqual(reader['matching'], 240)
+                self.assertEqual(reader['missing'], 0)
+                self.assertEqual(reader['extra'], 0)
+
+    def test_full_pipeline_fidelity_for_deterministic_backlogs(self):
+        for mode, delay in [('report', 0), ('fragmented', 0), ('burst', 0), ('report', .001)]:
+            with self.subTest(mode=mode, delay=delay):
+                result = run_scripted(240, mode, delay)
+                for stage in ('reader', 'frames', 'backend'):
+                    self.assertEqual(result[stage]['matching'], 240)
+                    self.assertTrue(result[stage]['exact_order'])
+                    self.assertEqual(result[stage]['extra'], 0)
+                    self.assertEqual(result[stage]['missing'], 0)
+                for transition in ('pen_down', 'pen_up', 'pen_leave'):
+                    self.assertEqual(result['transitions'][transition],
+                                     {'expected': 20, 'observed': 20})
+
 
 if __name__ == '__main__':
     unittest.main()
