@@ -307,3 +307,40 @@ backend. These are not all equivalent to missing behavioral guarantees;
 do not fabricate unsupported queue items or bless an incomplete backend
 merely to increase branch coverage. Physical hardware and native/GUI
 runtime testing remain separate.
+
+## Patch 0011: bounded backlog and explicit overload termination
+
+The production FIFO has a fixed capacity of 1024 queued messages, including
+pen frames, rotation, shortcuts and the normal EOF/disconnect marker. The
+in-flight callback and one dispatcher lookahead item are outside that bound.
+Each producer uses nonblocking admission; none may wait for a free slot.
+The first failed admission signals cancellation and reports one overload
+failure to the existing session owner outside the drawing FIFO. All producers
+stop publishing cooperatively. The owner alone performs remote restoration
+and resource cleanup, and the dispatcher alone performs final input release.
+An active callback is allowed to finish; outstanding queued messages are
+abandoned, not replayed. A full FIFO at EOF is also a failed admission and
+terminates via the same path. Explicit stop before overload suppresses the
+unnecessary failure report. Normal shutdown replaces the queue and its stats.
+
+This is a fail-safe bound, not a latency target or a lossless overload mode.
+A stroke can be truncated on overload, and the failure is explicit. No automatic
+reconnect, rate adaptation or contact-frame coalescing is introduced. Existing
+safe idle-hover coalescing remains unchanged. The queue records peak occupancy,
+oldest currently waiting age and maximum residence time of dequeued messages
+using a monotonic clock. These are local queue measurements, not end-to-end
+latency or a bound on buffering in the OS, SSH or Kindle. The exceptional path
+uses a short lock to deduplicate simultaneous full observations; neither I/O
+nor callbacks execute under that lock. Normal queue operations use the existing
+queue mutex. The existing periodic debug diagnostics and overload error expose
+these measurements. No new persisted preference is added yet.
+
+Ten scripted tests cover the exact production capacity, FIFO and age accounting,
+full-queue EOF, all producer paths, simultaneous overflow, concurrent cancellation,
+same-thread final release, fresh queues, 4800 samples across repeated temporary
+backlogs and benchmark capacity. One loopback SSH test gates the recording
+backend during pen contact, submits more than 1024 frames, and checks that the
+actual session owner wakes, requests restoration, joins workers and releases
+active input exactly once. Expected suite: 192 tests, no expected failures.
+Physical input, sustained native backend performance and actual Kindle UI
+restoration remain outside this test scope.

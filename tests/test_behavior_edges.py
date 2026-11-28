@@ -258,8 +258,8 @@ class ConnectorEdges(unittest.TestCase):
         def publish(item):
             original(item)
             c.request_stop()
-        original = c._dispatch_queue.put
-        with patch.object(c._dispatch_queue, 'put', side_effect=publish):
+        original = c._dispatch_queue.put_nowait
+        with patch.object(c._dispatch_queue, 'put_nowait', side_effect=publish):
             self.assertFalse(c._publish_frames([first, second]))
         self.assertEqual(queued(c), [first])
 

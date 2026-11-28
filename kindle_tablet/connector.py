@@ -16,7 +16,7 @@ import paramiko
 from .config import Config
 from .calibration import DeviceCapabilities
 from .events import ControlCode, EventParser
-from .dispatch import same_idle_hover
+from .dispatch import DispatchQueue, same_idle_hover
 
 log = logging.getLogger(__name__)
 
@@ -46,7 +46,8 @@ class KindleConnector:
 
     Lifecycle calls (connect/start_streaming/stop) belong to one controller
     and must be serialized by that caller. Workers own their individual I/O
-    resources; they never publish handles or change the cancellation signal.
+    resources; they never publish handles or perform session cleanup. Workers
+    may signal cancellation on queue overflow, exactly like request_stop().
     """
 
     def __init__(self, config: Config, on_pen: Callable | None = None,
@@ -67,7 +68,8 @@ class KindleConnector:
         self.pen_device = ""
         self.capabilities = None
         self.parser = EventParser(arch_bits=32)
-        self._dispatch_queue: queue.Queue = queue.Queue()
+        self._dispatch_queue = DispatchQueue()
+        self._overload_lock = threading.Lock()
         # Readiness is a notification, not a transfer of resource ownership.
         self._ready = {name: threading.Event() for name in
                        ("pen", "rotation", "shortcut")}
@@ -347,16 +349,41 @@ class KindleConnector:
             if event[0] == "control" and event[1] == ControlCode.CTRL_DISCONNECT:
                 # An in-band disconnect is terminal, just like EOF.
                 return False
-            self._dispatch_queue.put(event)
+            if not self._publish_event(event):
+                return False
         return True
+
+    def _publish_event(self, event) -> bool:
+        """Never block a producer or silently discard an event on overflow.
+
+        The first full-queue observation cancels the pipeline. In-flight
+        callbacks may finish; the dispatcher alone performs final release.
+        The lock is used only on the exceptional path to deduplicate reports.
+        """
+        if not self._running:
+            return False
+        try:
+            self._dispatch_queue.put_nowait(event)
+            return True
+        except queue.Full:
+            with self._overload_lock:
+                if not self._running:
+                    return False
+                self.request_stop()
+            depth, peak, oldest, max_wait = self._dispatch_queue.backlog()
+            reason = (f"Input queue overload (capacity={self._dispatch_queue.maxsize}, "
+                      f"depth={depth}, peak={peak}, oldest={oldest:.1f}ms, "
+                      f"max_wait={max_wait:.1f}ms); cancelling drawing session")
+            log.error("%s", reason)
+            self._report_failure(reason)
+            return False
 
     def _report_failure(self, reason: str) -> None:
         if self.on_failure is not None:
             self.on_failure(reason)
 
     def _stream_ended(self, reason: str) -> None:
-        if self._running:
-            self._dispatch_queue.put(("control", ControlCode.CTRL_DISCONNECT, 0))
+        if self._publish_event(("control", ControlCode.CTRL_DISCONNECT, 0)):
             self._report_failure(reason)
 
     def request_stop(self) -> None:
@@ -419,6 +446,7 @@ class KindleConnector:
                             "max_write=%.1fms, slow_writes=%d, max_gap=%.1fms",
                             dispatched, max_qsize, coalesced,
                             max_write_ms, slow_writes, max_gap_ms)
+                        self._log_backlog()
                     last_report = now
                     max_qsize = 0
                     slow_writes = 0
@@ -488,6 +516,7 @@ class KindleConnector:
                         "max_write=%.1fms, slow_writes=%d, max_gap=%.1fms",
                         dispatched, max_qsize, coalesced,
                         max_write_ms, slow_writes, max_gap_ms)
+                    self._log_backlog()
                 last_report = now
                 max_qsize = 0
                 slow_writes = 0
@@ -496,6 +525,12 @@ class KindleConnector:
                 dispatched = 0
                 max_gap_ms = 0.0
         return terminal
+
+    def _log_backlog(self) -> None:
+        if log.isEnabledFor(logging.DEBUG):
+            depth, peak, oldest, max_wait = self._dispatch_queue.backlog()
+            log.debug("backlog: depth=%d, peak=%d, oldest=%.1fms, max_wait=%.1fms",
+                      depth, peak, oldest, max_wait)
 
     def _start_rotation_monitor(self) -> None:
         """Monitor /tmp/tablet-rotation for changes written by tablet-ui."""
@@ -521,7 +556,8 @@ class KindleConnector:
             if initial and self._running:
                 try:
                     last_value = int(initial)
-                    self._dispatch_queue.put(("control", ControlCode.CTRL_ROTATION, last_value))
+                    if not self._publish_event(("control", ControlCode.CTRL_ROTATION, last_value)):
+                        return
                 except ValueError:
                     pass
         except Exception:
@@ -551,7 +587,8 @@ class KindleConnector:
                             if angle != last_value:
                                 last_value = angle
                                 log.info("Rotation file changed: %d", angle)
-                                self._dispatch_queue.put(("control", ControlCode.CTRL_ROTATION, angle))
+                                if not self._publish_event(("control", ControlCode.CTRL_ROTATION, angle)):
+                                    return
                         except ValueError:
                             pass
         except Exception as e:
@@ -593,9 +630,10 @@ class KindleConnector:
                         try:
                             shortcut_id = int(line)
                             log.info("Shortcut triggered: %d", shortcut_id)
-                            self._dispatch_queue.put(
+                            if not self._publish_event(
                                 ("control", ControlCode.CTRL_SHORTCUT, shortcut_id)
-                            )
+                            ):
+                                return
                         except ValueError:
                             pass
         except Exception as e:

@@ -12,6 +12,7 @@ from tests.recording_backend import RecordingBackend
 from kindle_tablet.config import Config
 from kindle_tablet.connector import KindleConnector
 from kindle_tablet.events import PenFrame
+from kindle_tablet.dispatch import DispatchQueue
 
 _was_enabled = gc.isenabled()
 try:
@@ -86,7 +87,7 @@ class ScriptedSSH:
         self.channel.close()
 
 
-class DrainQueue(queue.Queue):
+class DrainQueue(DispatchQueue):
     """Let the real dispatcher finish synchronously after a finite workload."""
     def __init__(self, connector):
         super().__init__()

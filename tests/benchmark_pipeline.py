@@ -20,6 +20,7 @@ import threading
 import time
 
 from kindle_tablet.connector import KindleConnector
+from kindle_tablet.dispatch import DISPATCH_CAPACITY, DispatchQueue
 from tests.behavior_support import (config_for, handler_for, join_workers,
                                     run_reader, wait_for_session)
 from tests.kindle_stub import Digitizer, KindleStub, Pen, fragments
@@ -80,7 +81,7 @@ def percentiles(values):
             for name, p in [('p50', .5), ('p95', .95), ('p99', .99), ('max', 1)]}
 
 
-class MeasuredQueue(queue.Queue):
+class MeasuredQueue(DispatchQueue):
     """Observe the existing queue without changing enqueue/dequeue/coalescing.
 
     Idle is set by the dispatcher's next blocking get on an empty queue, not
@@ -90,13 +91,11 @@ class MeasuredQueue(queue.Queue):
     def __init__(self, connector):
         super().__init__()
         self.connector = connector
-        self.peak = 0
         self.idle = threading.Event()
         self.finite = False
 
     def _put(self, item):
         super()._put(item)
-        self.peak = max(self.peak, self._qsize())
         self.idle.clear()
 
     def get(self, block=True, timeout=None):
@@ -164,6 +163,8 @@ def metrics(expected, observation, receiver, measured, wall, cpu, sent=None):
                   transitions={name: {'expected': sum(c[0] == name for c in desired),
                                       'observed': sum(c[0] == name for c in outputs)}
                                for name in ('pen_down', 'pen_up', 'pen_leave')})
+    _, _, oldest_ms, max_wait_ms = measured.backlog()
+    result.update(oldest_queued_ms=round(oldest_ms, 4), max_queue_wait_ms=round(max_wait_ms, 4))
     result['callbacks_per_second'] = round(len(actual) / max(wall, 1e-9), 2)
     result['matching_frames_per_second'] = round(result['frames']['matching'] / max(wall, 1e-9), 2)
     if sent is not None:
@@ -180,6 +181,8 @@ def metrics(expected, observation, receiver, measured, wall, cpu, sent=None):
 
 def run_scripted(count, mode, delay=0):
     reports, expected = workload(count)
+    if len(reports) + 1 > DISPATCH_CAPACITY:
+        raise ValueError("Scripted preload must fit the bounded queue, including EOF")
     chunks = reports if mode == 'report' else [b''.join(reports)]
     if mode == 'fragmented':
         chunks = list(fragments(chunks[0], (1, 7, 19, 131)))
@@ -217,6 +220,8 @@ def run_ssh(count, rate, delay=0):
     with KindleStub() as stub:
         cfg = config_for(stub.port)
         c = KindleConnector(cfg)
+        failures = []
+        c.on_failure = failures.append
         measured = MeasuredQueue(c)
         c._dispatch_queue = measured
         try:
@@ -245,6 +250,8 @@ def run_ssh(count, rate, delay=0):
             if len(readers) != 1:
                 raise RuntimeError('expected one production pen reader')
             join_workers(readers)
+            if not c._running:
+                raise RuntimeError(f"benchmark pipeline cancelled: {failures}")
             if not measured.idle.wait(10):
                 raise TimeoutError('dispatcher did not finish workload')
             result = metrics(expected, observation, receiver, measured,
@@ -272,10 +279,10 @@ def main(argv=None):
     parser.add_argument('--repeat', type=int, default=3)
     parser.add_argument('--scripted-only', action='store_true')
     args = parser.parse_args(argv)
-    if (not 1 <= args.reports <= 100000 or not 1 <= args.repeat <= 20 or
+    if (not 1 <= args.reports <= ((DISPATCH_CAPACITY - 1) // 12) * 12 or not 1 <= args.repeat <= 20 or
             not math.isfinite(args.seconds) or not 0 < args.seconds <= 60 or
             any(not 1 <= r <= 10000 or r * args.seconds > 100000 for r in args.rates)):
-        parser.error('positive bounded workload required (max 100000 reports per case)')
+        parser.error('positive bounded workload required (max 1020 scripted/burst reports, 100000 paced reports)')
     logging.basicConfig(level=logging.ERROR)
     failures = []
     original_hook = threading.excepthook

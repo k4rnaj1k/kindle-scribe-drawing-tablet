@@ -89,3 +89,26 @@ Never optimize for throughput at the expense of correctness. In particular,
 Class I should improve reader fidelity under burst/fragmentation; Class II
 should improve dispatch fidelity and ordering. No exact legacy loss counts
 are asserted by the benchmark instrument tests.
+
+## Patch 0011: bounded production queue
+
+The measuring queue now subclasses the actual bounded `DispatchQueue` (1024
+messages). Default workloads are unchanged; normal EOF consumes a queue slot.
+`--reports` is limited to 1020 so the rounded scripted preload plus EOF fits.
+The new fields `oldest_queued_ms` and `max_queue_wait_ms` describe local FIFO
+residence, not callback time or source-to-screen latency. An unexpected
+production cancellation is a benchmark error, not successful event loss.
+The normal suite exercises deliberate overload separately with deterministic
+callback gates, including a real loopback SSH session. It checks safe abort,
+not lossless delivery beyond capacity.
+
+For longer paced normal workloads without increasing the preloaded bursts:
+
+```sh
+python3 -m tests.benchmark_pipeline --seconds 10 --rates 240 1000 --repeat 3
+```
+
+The 5 ms slow-receiver case remains the original 240-report workload for
+comparability. The long paced cases send 2400 and 10008 frames respectively
+(rounded to complete strokes); they can expose accumulation that a one-second
+sample misses. They still use a recording backend, not native hardware.

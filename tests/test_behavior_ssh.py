@@ -158,3 +158,48 @@ class SSHBehaviorTests(unittest.TestCase):
             self.assertEqual(names(receiver), ['move', 'button_down', 'pen_down',
                                                 'button_up', 'pen_leave'])
         self.assertFalse(stub.errors, stub.errors)
+
+    def test_real_session_overload_wakes_owner_and_releases(self):
+        import threading
+        from kindle_tablet.dispatch import DISPATCH_CAPACITY
+        from kindle_tablet.main import TabletHandler
+        from kindle_tablet.session import TabletSession
+        from tests.recording_backend import RecordingBackend
+        entered, allow = threading.Event(), threading.Event()
+
+        class GatedBackend(RecordingBackend):
+            def pen_down(self, *args):
+                super().pen_down(*args)
+                entered.set()
+                if not allow.wait(10):
+                    raise RuntimeError('test gate timed out')
+
+        with KindleStub() as stub:
+            cfg = config_for(stub.port)
+            receiver = GatedBackend()
+            c = KindleConnector(cfg)
+            restored = []
+            owner = TabletSession(cfg, c, lambda: receiver, TabletHandler,
+                                  lambda _: True, lambda _: restored.append(True), True)
+            try:
+                self.assertTrue(owner.start())
+                wait_for_session(stub, c)
+                d = Digitizer()
+                stub.send(d.report(in_range=True, x=1, touching=True, pressure=500, button1=True))
+                self.assertTrue(entered.wait(5))
+                with self.assertLogs('kindle_tablet.connector', level='ERROR'):
+                    stub.send(b''.join(d.report(x=i+2) for i in range(DISPATCH_CAPACITY+1)))
+                    self.assertTrue(owner._stop_requested.wait(5))
+                self.assertEqual(c._dispatch_queue.qsize(), DISPATCH_CAPACITY)
+                self.assertFalse(c._running)
+            finally:
+                allow.set()
+                owner.close()
+            failures = owner.failures()
+            self.assertEqual(len(failures), 1)
+            self.assertIn('overload', failures[0])
+            self.assertEqual(restored, [True])
+            self.assertTrue(owner.closed)
+            self.assertFalse(c._threads)
+            self.assertEqual(names(receiver), ['button_down', 'pen_down', 'button_up', 'pen_leave'])
+        self.assertFalse(stub.errors, stub.errors)
