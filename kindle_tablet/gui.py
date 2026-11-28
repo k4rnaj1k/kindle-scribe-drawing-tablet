@@ -23,18 +23,13 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Optional
 
 from .config import Config, KindleConfig, TabletConfig
-from .connector import KindleConnector
 from .main import (
     CONFIG_PATH,
-    TabletHandler,
-    create_input_backend,
+    create_session,
     load_config,
-    restore_kindle,
     save_config,
-    setup_kindle_tablet_mode,
 )
 
 # ── optional system-tray (Windows only – pystray crashes on macOS main thread) ─
@@ -253,9 +248,9 @@ class KindleTabletApp(tk.Tk):
 
         # ── state ─────────────────────────────────────────────────────────────
         self._cfg: Config = load_config(CONFIG_PATH)
-        self._connector: Optional[KindleConnector] = None
-        self._handler = None
-        self._backend = None
+        self._session = None
+        self._closing = False
+        self._cleanup_incomplete = False
         self._running = False
         self._log_queue: queue.Queue = queue.Queue()
         self._tray_icon = None
@@ -734,6 +729,8 @@ class KindleTabletApp(tk.Tk):
             self._do_connect()
 
     def _do_connect(self) -> None:
+        if self._session is not None:
+            return
         self._cfg = self._collect_config()
         if not self._cfg.kindle.host:
             messagebox.showerror("Missing host", "Please enter the Kindle IP address.")
@@ -745,66 +742,59 @@ class KindleTabletApp(tk.Tk):
 
         self._conn_btn.config_btn(text="Connecting…", bg=C_YELLOW, disabled=True)
         self._set_status("Connecting…", C_YELLOW, pulse=True)
-        threading.Thread(target=self._connect_thread, daemon=True).start()
+        self._session = create_session(self._cfg, self._clear_screen_var.get())
+        threading.Thread(target=self._connect_thread, args=(self._session,), daemon=True).start()
 
-    def _connect_thread(self) -> None:
-        cfg = self._cfg
+    def _connect_thread(self, session) -> None:
+        error = None
         try:
-            connector = KindleConnector(cfg)
-            connector.connect()
-        except Exception as e:
-            self._schedule(self._on_connect_failed, str(e))
-            return
-
-        if self._clear_screen_var.get():
-            setup_kindle_tablet_mode(connector)
-
-        try:
-            backend = create_input_backend()
-        except Exception as e:
-            connector.stop()
-            self._schedule(self._on_connect_failed, f"Input backend: {e}")
-            return
-
-        handler = TabletHandler(cfg, backend)
-        connector.on_pen     = handler.on_pen
-        connector.on_control = handler.on_control
-
-        try:
-            connector.start_streaming()
-            handler._original_max_x = cfg.tablet.kindle_max_x
-            handler._original_max_y = cfg.tablet.kindle_max_y
-            handler._compute_mapping()
-        except Exception as e:
-            connector.stop()
-            self._schedule(self._on_connect_failed, str(e))
-            return
-
-        self._connector = connector
-        self._handler   = handler   # keep strong refs so GC never drops them
-        self._backend   = backend
-        self._running   = True
-        try:
-            save_config(cfg, CONFIG_PATH)
-        except Exception:
-            pass
-        self._schedule(self._on_connected)
+            if session.start():
+                try:
+                    save_config(session.config, CONFIG_PATH)
+                except Exception:
+                    pass
+                self._schedule(self._on_connected)
+                session.wait()
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            try:
+                session.close()
+            except Exception as exc:
+                error = f"Cleanup failed: {exc}"
+            failures = session.failures()
+            if failures:
+                error = error or "; ".join(failures)
+            self._schedule(self._session_finished, session, error)
 
     def _do_stop(self) -> None:
         self._conn_btn.config_btn(text="Stopping…", bg=C_YELLOW, disabled=True)
         self._set_status("Stopping…", C_YELLOW, pulse=True)
-        threading.Thread(target=self._stop_thread, daemon=True).start()
+        if self._session is not None:
+            self._session.request_stop()
 
-    def _stop_thread(self) -> None:
-        if self._connector:
-            if self._clear_screen_var.get():
-                restore_kindle(self._connector)
-            self._connector.stop()
-            self._connector = None
+    def _session_finished(self, session, error) -> None:
         self._running = False
-        self._schedule(self._on_disconnected)
+        if not session.closed:
+            # Do not allow another session while old workers may still own input.
+            self._set_status("Cleanup incomplete — restart required", C_RED)
+            self._conn_btn.config_btn(text="Cleanup incomplete", bg=C_RED, disabled=True)
+            log.error("%s", error)
+            self._closing = False
+            self._cleanup_incomplete = True
+            return
+        self._session = None
+        if self._closing:
+            self._finish_close()
+        elif error:
+            self._on_connect_failed(error)
+        else:
+            self._on_disconnected()
 
     def _on_connected(self) -> None:
+        if self._closing:
+            return
+        self._running = True
         host = self._cfg.kindle.host
         self._set_status(f"Connected  ·  {host}", C_GREEN)
         self._conn_btn.config_btn(text="Disconnect",
@@ -836,17 +826,25 @@ class KindleTabletApp(tk.Tk):
     # ── close ─────────────────────────────────────────────────────────────────
 
     def _on_close(self) -> None:
-        if self._running:
-            if not messagebox.askyesno("Quit?",
-                                       "Kindle Tablet is connected.\nDisconnect and quit?"):
+        if self._cleanup_incomplete:
+            if messagebox.askyesno("Quit?", "Cleanup is incomplete. Quit anyway?"):
+                self._finish_close()
+            return
+        if self._session is not None:
+            if not messagebox.askyesno("Quit?", "Disconnect and quit?"):
                 return
+            self._closing = True
             self._do_stop()
+            return
+        self._finish_close()
+
+    def _finish_close(self) -> None:
         try:
             save_config(self._collect_config(), CONFIG_PATH)
         except Exception:
             pass
         self._stop_pulse()
-        self.after(500, self.destroy)
+        self.destroy()
 
     # ── tray ──────────────────────────────────────────────────────────────────
 

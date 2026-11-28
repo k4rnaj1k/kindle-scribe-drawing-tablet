@@ -119,7 +119,6 @@ class MonitorLifecycleTests(unittest.TestCase):
         self.assertFalse(c._threads)
         self.assertTrue(channel.closed)
 
-    @unittest.expectedFailure
     def test_bug_reused_connector_does_not_keep_partial_wire_record(self):
         old = Digitizer().report(in_range=True, x=321)
         c = run_reader([old[:7]])
@@ -218,7 +217,9 @@ class WorkerOwnershipTests(unittest.TestCase):
         import socket
         d = Digitizer()
         c = run_reader([socket.timeout('idle'), d.report(in_range=True, x=27)])
-        self.assertEqual([item[1].x for item in queued(c)], [27])
+        items = queued(c)
+        self.assertEqual([item[1].x for item in items if item[0] == 'pen'], [27])
+        self.assertEqual(items[-1], ('control', 2, 0))
         self.assertFalse(c._ready['pen'].is_set())
 
     def test_close_failure_is_reported_and_readiness_cleared(self):
@@ -423,16 +424,23 @@ class CLIAdditionalTests(unittest.TestCase):
                 c = factory.return_value
                 def start():
                     order.append('start')
+                    self.assertTrue(callable(c.on_pen))
+                    self.assertTrue(callable(c.on_control))
                     if fail_start:
                         raise OSError('injected startup failure')
                     hooks[cli.signal.SIGINT](cli.signal.SIGINT, None)
                 c.start_streaming.side_effect = start
                 c.stop.side_effect = lambda: order.append('stop')
-                cli.main()
+                if fail_start:
+                    with self.assertRaises(SystemExit) as raised:
+                        cli.main()
+                    self.assertEqual(raised.exception.code, 1)
+                else:
+                    cli.main()
                 c.connect.assert_called_once()
                 c.stop.assert_called_once()
-                self.assertTrue(callable(c.on_pen))
-                self.assertTrue(callable(c.on_control))
+                self.assertIsNone(c.on_pen)
+                self.assertIsNone(c.on_control)
             self.assertEqual(cli.load_config(path).kindle.key_path, '/test-only/key')
         return order
 

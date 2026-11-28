@@ -204,3 +204,37 @@ fixed here. End-to-end failure decisions, release ordering, session-local
 state, bounded backpressure, remote recovery and GUI/native validation
 remain outside this patch. Local tests use real connector logic with
 scripted transports; real SSH verification requires Paramiko.
+
+## Session ownership (0008)
+
+`TabletSession` is a single-use controller-owned scope, used by both CLI and GUI.
+The GUI sends stop requests to its existing connection worker rather than launching
+another cleanup worker. Network and dispatch workers report terminal failures to
+an independent notification queue/event; they never perform session cleanup.
+The session cancels input before requesting remote UI restoration, then closes the
+connector and verifies worker termination. Restoration is marked necessary before
+setup begins, so partially successful setup cannot bypass cleanup. The remote
+commands are best-effort: submission is not proof that the remote UI recovered.
+A controller timeout retains the connector/worker references and blocks GUI reuse.
+
+The dispatcher is the sole owner of output transitions, including final release.
+On explicit cancellation or application-level failure, queued drawing work may
+be discarded; no input callbacks follow the dispatcher's final release. A bare
+connector consumer also receives a terminal FIFO disconnect on pen EOF, I/O
+failure, failed TCP setup or an in-band disconnect. Later input is ignored after
+that marker. Terminal notifications do not add output for already neutral pen
+state. The pen stream is required; optional rotation/shortcut monitor failures
+remain logged, rather than independently terminating the session. The data queue
+is still unbounded; sustained overload and dead-network watchdogs are not solved.
+
+After a successful connector stop, parser, queue, readiness and cancellation
+objects are freshly constructed; they are not reset while any worker is alive.
+Each application session constructs a new handler/backend. Capability discovery
+precedes handler creation and dispatch startup. Config separation and native
+backend/GUI runtime validation are still out of scope. Startup/remote command I/O
+can block, and `start()` indicates workers launched, not all monitors ready.
+
+The original five remaining Class III expected-failure decorators are removed.
+The expanded tests cover ownership, explicit cancellation, failures, state
+isolation and actual loopback SSH disconnect handling. Full strict suite expected:
+141 tests, 137 ordinary passes and 4 expected failures (Classes IV and V).

@@ -73,7 +73,7 @@ class ReaderBehaviorTests(unittest.TestCase):
     def test_control_records_are_forwarded(self):
         control = struct.pack('<IIHHi', 0, 0, 0xff, 3, 5)
         c = run_reader([control[:9], control[9:]])
-        self.assertEqual(queued(c), [('control', 3, 5)])
+        self.assertEqual(queued(c), [('control', 3, 5), ('control', ControlCode.CTRL_DISCONNECT, 0)])
 
     def test_bug_batched_reads_preserve_each_pen_state(self):
         d = Digitizer()
@@ -87,7 +87,6 @@ class ReaderBehaviorTests(unittest.TestCase):
                                   (20, True, True, 900), (20, False, True, 0),
                                   (20, False, False, 0)])
 
-    @unittest.expectedFailure
     def test_bug_reader_disconnect_notifies_consumer(self):
         c = run_reader([Digitizer().report(in_range=True, x=10)])
         self.assertIn(('control', ControlCode.CTRL_DISCONNECT, 0), queued(c))
@@ -97,7 +96,8 @@ class ReaderBehaviorTests(unittest.TestCase):
         payload = (d.report(in_range=True, x=10) + struct.pack('<IIHHi', 0, 0, 0xff, 1, 90)
                    + d.report(x=20))
         items = queued(run_reader([payload]))
-        self.assertEqual([i[0] for i in items], ['pen', 'control', 'pen'])
+        self.assertEqual([i[0] for i in items], ['pen', 'control', 'pen', 'control'])
+        self.assertEqual(items[-1], ('control', ControlCode.CTRL_DISCONNECT, 0))
         self.assertEqual(items[1], ('control', 1, 90))
         self.assertEqual(signatures(items), [(10, False, True, 0), (20, False, True, 0)])
 
@@ -331,7 +331,7 @@ class TcpReaderBehaviorTests(unittest.TestCase):
             c._tcp_read_loop()
         self.assertEqual(factory.call_count, 5)
         self.assertTrue(all(s.closed for s in sockets))
-        self.assertEqual(queued(c), [])
+        self.assertEqual(queued(c), [('control', ControlCode.CTRL_DISCONNECT, 0)])
 
     def test_bug_tcp_batched_reports_preserve_each_state(self):
         c = KindleConnector(config_for())
@@ -359,6 +359,7 @@ class TcpReaderBehaviorTests(unittest.TestCase):
         with patch('kindle_tablet.connector.socket.socket', return_value=sock):
             c._tcp_read_loop()
         items = queued(c)
-        self.assertEqual([i[0] for i in items], ['pen', 'control', 'pen'])
+        self.assertEqual([i[0] for i in items], ['pen', 'control', 'pen', 'control'])
+        self.assertEqual(items[-1], ('control', ControlCode.CTRL_DISCONNECT, 0))
         self.assertEqual(items[1], ('control', 1, 90))
         self.assertEqual(signatures(items), [(10, False, True, 0), (20, False, True, 0)])

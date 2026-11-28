@@ -14,7 +14,7 @@ from typing import Callable
 import paramiko
 
 from .config import Config
-from .events import EventParser
+from .events import ControlCode, EventParser
 from .dispatch import same_idle_hover
 
 log = logging.getLogger(__name__)
@@ -54,9 +54,15 @@ class KindleConnector:
         self.on_pen = on_pen
         self.on_control = on_control
         self._ssh: paramiko.SSHClient | None = None
+        self._threads: list[threading.Thread] = []
+        self.on_failure: Callable | None = None
+        self._reset_stream()
+
+    def _reset_stream(self) -> None:
+        """Only the controller may replace state, after every worker has joined."""
         self._cancel = threading.Event()
         self._cancel.set()
-        self._threads: list[threading.Thread] = []
+        self._prepared = False
         self.parser = EventParser(arch_bits=32)
         self._dispatch_queue: queue.Queue = queue.Queue()
         # Readiness is a notification, not a transfer of resource ownership.
@@ -242,8 +248,8 @@ class KindleConnector:
         except Exception as e:
             log.warning("Could not read device caps, using defaults: %s", e)
 
-    def start_streaming(self) -> None:
-        """Start streaming input events from the Kindle."""
+    def prepare_streaming(self) -> None:
+        """Discover capabilities before the output owner starts consuming input."""
         if not self._ssh:
             raise RuntimeError("Not connected")
 
@@ -257,9 +263,19 @@ class KindleConnector:
         # Read device capabilities
         self.update_config_from_device(self.config.pen_device)
 
+        self._prepared = True
+
+    def start_streaming(self) -> None:
+        """Start streaming input events from the Kindle."""
+        if not self._ssh:
+            raise RuntimeError("Not connected")
+        if self._threads or self._running:
+            raise RuntimeError("Stop the previous stream before starting")
+        if not self._prepared:
+            self.prepare_streaming()
         self._running = True
 
-        t = threading.Thread(target=self._dispatch_loop, daemon=True, name="dispatcher")
+        t = threading.Thread(target=self._dispatch_worker, daemon=True, name="dispatcher")
         t.start()
         self._threads.append(t)
 
@@ -290,6 +306,7 @@ class KindleConnector:
 
         cmd = f"cat {device}"
         log.info("Starting SSH stream for %s: %s", device_type, cmd)
+        reason = "pen stream ended"
         try:
             with self._worker_channel(cmd, "pen") as channel:
                 if channel is None:
@@ -324,13 +341,57 @@ class KindleConnector:
                         max_recv_bytes = 0
                         recvs = 0
 
-                    for event in parser.feed(data):
-                        self._dispatch_queue.put(event)
+                    if not self._publish_frames(parser.feed(data)):
+                        return
         except Exception as e:
+            reason = f"pen stream failed: {e}"
             if self._running:
                 log.error("Error reading %s: %s", device_type, e)
+        finally:
+            self._stream_ended(reason)
 
-    def _dispatch_loop(self) -> None:
+    def _publish_frames(self, events) -> bool:
+        for event in events:
+            if not self._running:
+                return False
+            if event[0] == "control" and event[1] == ControlCode.CTRL_DISCONNECT:
+                # An in-band disconnect is terminal, just like EOF.
+                return False
+            self._dispatch_queue.put(event)
+        return True
+
+    def _report_failure(self, reason: str) -> None:
+        if self.on_failure is not None:
+            self.on_failure(reason)
+
+    def _stream_ended(self, reason: str) -> None:
+        if self._running:
+            self._dispatch_queue.put(("control", ControlCode.CTRL_DISCONNECT, 0))
+            self._report_failure(reason)
+
+    def request_stop(self) -> None:
+        """Thread-safe cancellation request; only the controller calls stop()."""
+        self._cancel.set()
+
+    def _dispatch_worker(self) -> None:
+        terminal_delivered = False
+        try:
+            terminal_delivered = self._dispatch_loop()
+        except Exception as exc:
+            log.exception("Dispatch failed")
+            self._report_failure(f"dispatch failed: {exc}")
+        finally:
+            # The dispatch thread is the sole owner of input transitions.
+            # A terminal message may already have released input; handlers
+            # must make this final notification idempotent.
+            if not terminal_delivered and self.on_control is not None:
+                try:
+                    self.on_control(ControlCode.CTRL_DISCONNECT, 0)
+                except Exception as exc:
+                    log.exception("Final input release failed")
+                    self._report_failure(f"input release failed: {exc}")
+
+    def _dispatch_loop(self) -> bool:
         """Dispatch queued events to callbacks, coalescing redundant move events.
 
         Runs in its own thread so HID writes never block the reader thread.
@@ -351,6 +412,7 @@ class KindleConnector:
         max_gap_ms = 0.0
         pending = None
         previous_pen = None
+        terminal = False
 
         while self._running:
             try:
@@ -376,6 +438,8 @@ class KindleConnector:
                     max_gap_ms = 0.0
                 continue
 
+            if not self._running or terminal:
+                continue
             qsize = self._dispatch_queue.qsize()
             if qsize > max_qsize:
                 max_qsize = qsize
@@ -403,7 +467,7 @@ class KindleConnector:
                             pending = next_item
                             break
                 previous_pen = pen_state
-                if self.on_pen:
+                if self.on_pen and self._running:
                     t0 = time.monotonic()
                     self.on_pen(pen_state)
                     elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -420,8 +484,11 @@ class KindleConnector:
 
             elif ev_type == "control":
                 previous_pen = None
-                if self.on_control:
-                    self.on_control(item[1], item[2])
+                if self._running:
+                    if self.on_control:
+                        self.on_control(item[1], item[2])
+                    if item[1] == ControlCode.CTRL_DISCONNECT:
+                        terminal = True
 
             now = time.monotonic()
             if now - last_report >= 1.0:
@@ -438,6 +505,7 @@ class KindleConnector:
                 coalesced = 0
                 dispatched = 0
                 max_gap_ms = 0.0
+        return terminal
 
     def _start_rotation_monitor(self) -> None:
         """Monitor /tmp/tablet-rotation for changes written by tablet-ui."""
@@ -568,6 +636,13 @@ class KindleConnector:
         self._start_shortcut_monitor()
 
     def _tcp_read_loop(self) -> None:
+        """Report all terminal TCP exits, including exhausted startup retries."""
+        try:
+            self._read_tcp_stream()
+        finally:
+            self._stream_ended("TCP pen stream ended or failed")
+
+    def _read_tcp_stream(self) -> None:
         """Read events from TCP socket."""
         host = self.config.kindle.host
         port = self.config.kindle.stream_port
@@ -635,8 +710,8 @@ class KindleConnector:
                     max_recv_bytes = 0
                     recvs = 0
 
-                for event in parser.feed(data):
-                    self._dispatch_queue.put(event)
+                if not self._publish_frames(parser.feed(data)):
+                    return
         except Exception as e:
             if self._running:
                 log.error("TCP read error: %s", e)
@@ -654,7 +729,7 @@ class KindleConnector:
         """
         if threading.current_thread() in self._threads:
             raise RuntimeError("A worker cannot stop its own connector")
-        self._running = False
+        self.request_stop()
         ssh = self._ssh
         if ssh is not None:
             try:
@@ -679,4 +754,5 @@ class KindleConnector:
         if self._threads:
             raise TimeoutError("Connector workers still running: " +
                                ", ".join(t.name for t in self._threads))
+        self._reset_stream()
         log.info("Disconnected from Kindle.")

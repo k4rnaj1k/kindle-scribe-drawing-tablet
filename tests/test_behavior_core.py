@@ -247,7 +247,6 @@ class HandlerBehaviorTests(unittest.TestCase):
         h.on_pen(pen(tilt_x=-45, tilt_y=18))
         self.assertEqual(r.calls[-1].args[3:5], (.2, .5))
 
-    @unittest.expectedFailure
     def test_bug_disconnect_releases_active_input(self):
         h, r = handler_for()
         h.on_pen(pen(touching=True, pressure=800, button1=True))

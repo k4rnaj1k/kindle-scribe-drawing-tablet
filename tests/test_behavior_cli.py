@@ -64,7 +64,6 @@ class CLIBehaviorTests(unittest.TestCase):
                 self.assertEqual(result.exception.code, 1)
                 backend.assert_not_called()
 
-    @unittest.expectedFailure
     def test_bug_backend_initialization_failure_restores_tablet_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = ['kindle-tablet', '--host', '127.0.0.1', '--clear-screen',

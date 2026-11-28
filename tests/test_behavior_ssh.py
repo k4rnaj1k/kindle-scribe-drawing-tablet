@@ -103,7 +103,6 @@ class SSHBehaviorTests(unittest.TestCase):
                 report_paced(stub, r, Digitizer().stroke(steps=1))
                 self.assertEqual(names(r), ['move', 'pen_down', 'move', 'pen_up', 'pen_leave'])
 
-    @unittest.expectedFailure
     def test_bug_network_loss_during_contact_releases_input(self):
         with session() as (stub, r, c):
             d = Digitizer()
@@ -115,7 +114,39 @@ class SSHBehaviorTests(unittest.TestCase):
             stub.disconnect()
             readers = [t for t in c._threads if t.name == 'pen-reader']
             join_workers(readers)
+            r.wait_for_count(3)
+            self.assertTrue({'pen_up', 'pen_leave'}.intersection(names(r)))
         # Check after normal session cleanup too. No physical injection occurs.
         if 'pen_down' not in names(r):
             raise RuntimeError('test setup did not establish contact')
         self.assertTrue({'pen_up', 'pen_leave'}.intersection(names(r)))
+
+    def test_real_session_owner_wakes_on_network_loss_and_releases(self):
+        from kindle_tablet.main import TabletHandler
+        from kindle_tablet.session import TabletSession
+        from tests.recording_backend import RecordingBackend
+        with KindleStub() as stub:
+            cfg = config_for(stub.port)
+            receiver = RecordingBackend()
+            c = KindleConnector(cfg)
+            owner = TabletSession(cfg, c, lambda: receiver, TabletHandler,
+                                  lambda _: None, lambda _: None)
+            try:
+                self.assertTrue(owner.start())
+                wait_for_session(stub, c)
+                d = Digitizer()
+                stub.send(d.report(in_range=True, x=100))
+                receiver.wait_for_count(1)
+                stub.send(d.report(touching=True, pressure=500, button1=True))
+                receiver.wait_for_count(3)
+                stub.disconnect()
+                self.assertTrue(owner._stop_requested.wait(5))
+                owner.wait()
+            finally:
+                owner.close()
+            self.assertTrue(owner.closed)
+            self.assertFalse(c._threads)
+            self.assertTrue(owner.failures())
+            self.assertEqual(names(receiver), ['move', 'button_down', 'pen_down',
+                                                'button_up', 'pen_leave'])
+        self.assertFalse(stub.errors, stub.errors)

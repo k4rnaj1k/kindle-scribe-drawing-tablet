@@ -23,6 +23,7 @@ gc.disable()
 
 from .config import Config, KindleConfig, TabletConfig
 from .connector import KindleConnector
+from .session import TabletSession
 from .events import ControlCode, PenFrame, SHORTCUT_UNDO, SHORTCUT_REDO, \
     SHORTCUT_BRUSH_SMALLER, SHORTCUT_BRUSH_BIGGER, SHORTCUT_SAVE, SHORTCUT_SLASH
 
@@ -100,6 +101,8 @@ class TabletHandler:
         self.backend = backend
         self._pen_was_touching = False
         self._pen_was_button1 = False
+        self._pen_was_in_range = False
+        self._last_position = (0.0, 0.0)
         # Store original axis limits for rotation
         self._original_max_x = config.tablet.kindle_max_x
         self._original_max_y = config.tablet.kindle_max_y
@@ -178,23 +181,23 @@ class TabletHandler:
 
     def on_pen(self, pen: PenFrame) -> None:
         """Handle a pen state update."""
+        self._last_position = self.map_coords(pen.x, pen.y)
         if not pen.in_range:
-            # Pen left proximity entirely - send leave so macOS clears the device
-            if self._pen_was_touching:
-                x, y = self.map_coords(pen.x, pen.y)
-                self._pen_was_touching = False
+            # Ordinary proximity exit preserves the existing backend contract.
+            x, y = self._last_position
             if self._pen_was_button1:
-                x, y = self.map_coords(pen.x, pen.y)
                 self.backend.button_up(x, y)
                 self._pen_was_button1 = False
-            x, y = self.map_coords(pen.x, pen.y)
             if hasattr(self.backend, "pen_leave"):
                 self.backend.pen_leave(x, y)
             else:
                 self.backend.pen_up(x, y)
+            self._pen_was_touching = False
+            self._pen_was_in_range = False
             return
 
-        x, y = self.map_coords(pen.x, pen.y)
+        self._pen_was_in_range = True
+        x, y = self._last_position
         pressure = self.map_pressure(pen.pressure, touching=pen.touching)
         tilt_x = self.map_tilt(pen.tilt_x) if self.config.tablet.enable_tilt else 0.0
         tilt_y = self.map_tilt(pen.tilt_y) if self.config.tablet.enable_tilt else 0.0
@@ -202,17 +205,17 @@ class TabletHandler:
 
         # Handle stylus button (right-click)
         if pen.button1 and not self._pen_was_button1:
-            self.backend.button_down(x, y)
             self._pen_was_button1 = True
+            self.backend.button_down(x, y)
         elif not pen.button1 and self._pen_was_button1:
             self.backend.button_up(x, y)
             self._pen_was_button1 = False
 
         # Handle pen touch (left-click / draw)
         if pen.touching and not self._pen_was_touching:
+            self._pen_was_touching = True
             if hasattr(self.backend, "pen_down"):
                 self.backend.pen_down(x, y, pressure, tilt_x, tilt_y, eraser)
-            self._pen_was_touching = True
         elif not pen.touching and self._pen_was_touching:
             self.backend.pen_up(x, y)
             self._pen_was_touching = False
@@ -254,10 +257,27 @@ class TabletHandler:
             else:
                 log.warning("Backend does not support send_shortcut()")
         elif code == ControlCode.CTRL_DISCONNECT:
-            log.info("Tablet daemon disconnected")
+            self.release_input()
+
+    def release_input(self) -> None:
+        """Called by the output owner, never concurrently with on_pen()."""
+        x, y = self._last_position
+        # Try both independent releases even if the backend fails one of them.
+        try:
+            if self._pen_was_button1:
+                self.backend.button_up(x, y)
+                self._pen_was_button1 = False
+        finally:
+            if self._pen_was_in_range or self._pen_was_touching:
+                if hasattr(self.backend, "pen_leave"):
+                    self.backend.pen_leave(x, y)
+                elif self._pen_was_touching:
+                    self.backend.pen_up(x, y)
+                self._pen_was_touching = False
+                self._pen_was_in_range = False
 
 
-def setup_kindle_tablet_mode(connector: KindleConnector) -> None:
+def setup_kindle_tablet_mode(connector: KindleConnector) -> bool:
     """Set up the Kindle for tablet mode - stop framework, clear screen, show UI."""
     try:
         ssh = connector._ssh
@@ -283,11 +303,13 @@ def setup_kindle_tablet_mode(connector: KindleConnector) -> None:
                 ssh.exec_command('eips 5 20 "Tablet mode active"')
                 ssh.exec_command('eips 5 22 "Press Ctrl+C on host to exit"')
                 log.info("Kindle framework stopped, screen cleared.")
+            return True
     except Exception as e:
         log.warning("Could not set up tablet mode on Kindle: %s", e)
+    return False
 
 
-def restore_kindle(connector: KindleConnector) -> None:
+def restore_kindle(connector: KindleConnector) -> bool:
     """Restore the Kindle UI after tablet mode."""
     try:
         ssh = connector._ssh
@@ -297,9 +319,16 @@ def restore_kindle(connector: KindleConnector) -> None:
                 "start lab126_gui 2>/dev/null; "
                 "lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null"
             )
-            log.info("Kindle UI restored.")
+            log.info("Kindle UI restoration requested.")
+            return True
     except Exception as e:
         log.warning("Could not restore Kindle UI: %s", e)
+    return False
+
+
+def create_session(cfg: Config, clear_screen=False) -> TabletSession:
+    return TabletSession(cfg, KindleConnector(cfg), create_input_backend, TabletHandler,
+                         setup_kindle_tablet_mode, restore_kindle, clear_screen)
 
 
 def main() -> None:
@@ -357,77 +386,54 @@ def main() -> None:
     if args.save_config:
         save_config(cfg, args.config)
 
-    # Connect to Kindle
-    connector = KindleConnector(cfg)
-    try:
-        connector.connect()
-    except Exception as e:
-        log.error("Failed to connect to Kindle: %s", e)
-        sys.exit(1)
-
-    # List devices mode
+    # Device listing does not acquire drawing-session resources.
     if args.list_devices:
-        devices = connector.detect_devices()
-        print("\nInput devices on Kindle:")
-        for evname, devname in devices.items():
-            print(f"  /dev/input/{evname} -> {devname}")
-        connector.stop()
+        connector = KindleConnector(cfg)
+        try:
+            connector.connect()
+            devices = connector.detect_devices()
+            print("\nInput devices on Kindle:")
+            for evname, devname in devices.items():
+                print(f"  /dev/input/{evname} -> {devname}")
+        except Exception as e:
+            log.error("Could not list devices: %s", e)
+            sys.exit(1)
+        finally:
+            connector.stop()
         return
 
-    # Set up tablet mode on Kindle
-    if args.clear_screen:
-        setup_kindle_tablet_mode(connector)
-
-    # Create input backend
-    try:
-        backend = create_input_backend()
-    except Exception as e:
-        log.error("Failed to create input backend: %s", e)
-        connector.stop()
-        sys.exit(1)
-
-    # Create handler
-    handler = TabletHandler(cfg, backend)
-
-    # Wire up callbacks
-    connector.on_pen = handler.on_pen
-    connector.on_control = handler.on_control
-
-    # Start streaming
-    stop_event = threading.Event()
+    session = create_session(cfg, args.clear_screen)
 
     def on_signal(signum, frame):
-        log.info("Shutting down...")
-        stop_event.set()
+        session.request_stop()
 
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
+    status = 0
     try:
-        connector.start_streaming()
-
-        # Refresh handler's original axis limits now that device caps are read
-        handler._original_max_x = cfg.tablet.kindle_max_x
-        handler._original_max_y = cfg.tablet.kindle_max_y
-        handler._compute_mapping()
-
-        print("\n  Kindle Tablet active!")
-        print(f"  Mode: {cfg.mode} | Pen: {cfg.pen_device}")
-        print("  Press Ctrl+C to stop.\n")
-
-        # Save config with auto-detected values
-        if args.save_config:
-            save_config(cfg, args.config)
-
-        stop_event.wait()
+        if session.start():
+            print("\n  Kindle Tablet active!")
+            print(f"  Mode: {cfg.mode} | Pen: {cfg.pen_device}")
+            print("  Press Ctrl+C to stop.\n")
+            if args.save_config:
+                save_config(cfg, args.config)
+            session.wait()
     except Exception as e:
         log.error("Error: %s", e)
+        status = 1
     finally:
-        # Restore the Kindle UI if we set up tablet mode
-        if args.clear_screen:
-            restore_kindle(connector)
-        connector.stop()
-        print("Kindle Tablet stopped.")
+        try:
+            session.close()
+        except Exception as e:
+            log.error("Session cleanup failed: %s", e)
+            status = 1
+        for reason in session.failures():
+            log.error("Session failed: %s", reason)
+            status = 1
+        print("Kindle Tablet stopped." if session.closed else "Kindle Tablet cleanup incomplete.")
+    if status:
+        sys.exit(status)
 
 
 if __name__ == "__main__":
