@@ -17,24 +17,22 @@ Or via the installed entry-point:
 """
 
 import logging
+from dataclasses import replace
 import queue
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Optional
 
-from .config import Config, KindleConfig, TabletConfig
-from .connector import KindleConnector
+from .config import Config, KindleConfig
+from .koreader_patch import change_rotation_patch
+from .koreader_screen import change_screen_patch
 from .main import (
     CONFIG_PATH,
-    TabletHandler,
-    create_input_backend,
+    create_session,
     load_config,
-    restore_kindle,
     save_config,
-    setup_kindle_tablet_mode,
 )
 
 # ── optional system-tray (Windows only – pystray crashes on macOS main thread) ─
@@ -253,10 +251,12 @@ class KindleTabletApp(tk.Tk):
 
         # ── state ─────────────────────────────────────────────────────────────
         self._cfg: Config = load_config(CONFIG_PATH)
-        self._connector: Optional[KindleConnector] = None
-        self._handler = None
-        self._backend = None
+        self._session = None
+        self._closing = False
+        self._cleanup_incomplete = False
         self._running = False
+        self._patch_busy = False
+        self._patch_results = queue.Queue()
         self._log_queue: queue.Queue = queue.Queue()
         self._tray_icon = None
         self._pulse_job = None
@@ -505,6 +505,33 @@ class KindleTabletApp(tk.Tk):
                               variable=self._clear_screen_var)
         chk.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 2))
 
+        lbl("KOReader rotation publisher (New LUA Patch Method)", 7, 0, colspan=3)
+        patch_row = tk.Frame(parent, bg=C_BG)
+        patch_row.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        self._install_patch_btn = ttk.Button(
+            patch_row, text="Install rotation patch",
+            command=lambda: self._change_rotation_patch(True))
+        self._install_patch_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self._remove_patch_btn = ttk.Button(
+            patch_row, text="Remove rotation patch",
+            command=lambda: self._change_rotation_patch(False))
+        self._remove_patch_btn.pack(side=tk.LEFT)
+        lbl("KOReader blank drawing screen (New LUA Patch Method)", 9, 0, colspan=3)
+        screen_row = tk.Frame(parent, bg=C_BG)
+        screen_row.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        self._install_screen_btn = ttk.Button(
+            screen_row, text="Install screen patch",
+            command=lambda: self._change_rotation_patch(True, "screen"))
+        self._install_screen_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self._remove_screen_btn = ttk.Button(
+            screen_row, text="Remove screen patch",
+            command=lambda: self._change_rotation_patch(False, "screen"))
+        self._remove_screen_btn.pack(side=tk.LEFT)
+        tk.Label(parent, text="Restart KOReader after changing either patch.",
+                 bg=C_BG, fg=C_TEXT_DIM, font=FONT_SMALL,
+                 anchor="w").grid(row=11, column=0, columnspan=3, sticky="w")
+
+
     # ── Tablet fields ─────────────────────────────────────────────────────────
 
     def _build_tablet_fields(self, parent: tk.Frame) -> None:
@@ -627,11 +654,8 @@ class KindleTabletApp(tk.Tk):
                 key_path=self._key_var.get().strip(),
                 stream_port=self._cfg.kindle.stream_port,
             ),
-            tablet=TabletConfig(
-                kindle_max_x=self._cfg.tablet.kindle_max_x,
-                kindle_max_y=self._cfg.tablet.kindle_max_y,
-                kindle_max_pressure=self._cfg.tablet.kindle_max_pressure,
-                kindle_max_tilt=self._cfg.tablet.kindle_max_tilt,
+            tablet=replace(
+                self._cfg.tablet,
                 screen_region=region,
                 pressure_curve=round(self._pressure_var.get(), 3),
                 enable_tilt=self._tilt_var.get(),
@@ -725,6 +749,86 @@ class KindleTabletApp(tk.Tk):
             self.after_cancel(self._pulse_job)
             self._pulse_job = None
 
+    # ── KOReader rotation patch maintenance ──────────────────────────────────
+
+    def _refresh_patch_buttons(self) -> None:
+        state = (tk.DISABLED if self._patch_busy or self._session is not None
+                 or self._closing or self._cleanup_incomplete else tk.NORMAL)
+        self._install_patch_btn.configure(state=state)
+        self._remove_patch_btn.configure(state=state)
+        self._install_screen_btn.configure(state=state)
+        self._remove_screen_btn.configure(state=state)
+
+    def _change_rotation_patch(self, install: bool, kind: str = "rotation") -> None:
+        if self._patch_busy or self._session is not None or self._closing or self._cleanup_incomplete:
+            return
+        # Snapshot only SSH fields on the Tk thread, not unrelated tablet settings.
+        try:
+            kindle = KindleConfig(
+                host=self._host_var.get().strip(),
+                port=int(self._port_var.get()),
+                username=self._user_var.get().strip(),
+                password=self._pass_var.get(),
+                key_path=self._key_var.get().strip(),
+            )
+            if not kindle.host or not kindle.username or not 1 <= kindle.port <= 65535:
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror("Invalid SSH settings", "Enter a host, username and port from 1 to 65535.")
+            return
+        if not install and not messagebox.askyesno(
+                f"Remove {kind} patch?",
+                f"Remove the KOReader {kind} patch and its state file from {kindle.host}?\n"
+                "Restart KOReader afterward to unload it."):
+            return
+        self._patch_busy = True
+        self._refresh_patch_buttons()
+        self._conn_btn.config_btn(disabled=True)
+        log.info("%s KOReader %s patch on %s:%d…",
+                 "Installing" if install else "Removing", kind, kindle.host, kindle.port)
+        try:
+            threading.Thread(target=self._rotation_patch_worker,
+                             args=(kindle, install, kind), daemon=True,
+                             name="koreader-patch").start()
+        except Exception as exc:
+            self._rotation_patch_finished(install, str(exc), False, kind)
+            return
+        self.after(100, self._poll_patch_result)
+
+    def _rotation_patch_worker(self, kindle: KindleConfig, install: bool, kind: str = "rotation") -> None:
+        # Worker never touches Tk or the active drawing session.
+        try:
+            result = (change_screen_patch if kind == "screen" else change_rotation_patch)(kindle, install)
+        except Exception as exc:
+            self._patch_results.put((install, str(exc), False, kind))
+        else:
+            self._patch_results.put((install, result, True, kind))
+
+    def _poll_patch_result(self) -> None:
+        try:
+            result = self._patch_results.get_nowait()
+        except queue.Empty:
+            self.after(100, self._poll_patch_result)
+            return
+        self._rotation_patch_finished(*result)
+
+    def _rotation_patch_finished(self, install: bool, message: str, success: bool, kind: str = "rotation") -> None:
+        self._patch_busy = False
+        self._refresh_patch_buttons()
+        self._conn_btn.config_btn(disabled=False)
+        if success:
+            log.info("%s Restart KOReader and its SSH server.", message)
+            messagebox.showinfo(f"KOReader {kind} patch", message +
+                                "\n\nRestart KOReader, then start its SSH server again." +
+                                (("\nCheck Clear Kindle screen to use the KOReader overlay." if kind == "screen" else
+                                  "\nConnect in SSH mode with Clear Kindle screen unchecked to follow KOReader orientation.")
+                                 if install else "\nUntil restart, the running patch may recreate its state file."))
+        else:
+            log.error("%s patch operation failed: %s", kind.capitalize(), message)
+            messagebox.showerror(f"{kind.capitalize()} patch operation failed", message +
+                                 "\n\nEnsure KOReader SSH is running and its host key is trusted "
+                                 "in ~/.ssh/known_hosts (verify it with OpenSSH first).")
+
     # ── connection lifecycle ──────────────────────────────────────────────────
 
     def _toggle_connection(self) -> None:
@@ -734,6 +838,8 @@ class KindleTabletApp(tk.Tk):
             self._do_connect()
 
     def _do_connect(self) -> None:
+        if self._session is not None or self._patch_busy:
+            return
         self._cfg = self._collect_config()
         if not self._cfg.kindle.host:
             messagebox.showerror("Missing host", "Please enter the Kindle IP address.")
@@ -745,66 +851,61 @@ class KindleTabletApp(tk.Tk):
 
         self._conn_btn.config_btn(text="Connecting…", bg=C_YELLOW, disabled=True)
         self._set_status("Connecting…", C_YELLOW, pulse=True)
-        threading.Thread(target=self._connect_thread, daemon=True).start()
+        self._session = create_session(self._cfg, self._clear_screen_var.get())
+        self._refresh_patch_buttons()
+        threading.Thread(target=self._connect_thread, args=(self._session,), daemon=True).start()
 
-    def _connect_thread(self) -> None:
-        cfg = self._cfg
+    def _connect_thread(self, session) -> None:
+        error = None
         try:
-            connector = KindleConnector(cfg)
-            connector.connect()
-        except Exception as e:
-            self._schedule(self._on_connect_failed, str(e))
-            return
-
-        if self._clear_screen_var.get():
-            setup_kindle_tablet_mode(connector)
-
-        try:
-            backend = create_input_backend()
-        except Exception as e:
-            connector.stop()
-            self._schedule(self._on_connect_failed, f"Input backend: {e}")
-            return
-
-        handler = TabletHandler(cfg, backend)
-        connector.on_pen     = handler.on_pen
-        connector.on_control = handler.on_control
-
-        try:
-            connector.start_streaming()
-            handler._original_max_x = cfg.tablet.kindle_max_x
-            handler._original_max_y = cfg.tablet.kindle_max_y
-            handler._compute_mapping()
-        except Exception as e:
-            connector.stop()
-            self._schedule(self._on_connect_failed, str(e))
-            return
-
-        self._connector = connector
-        self._handler   = handler   # keep strong refs so GC never drops them
-        self._backend   = backend
-        self._running   = True
-        try:
-            save_config(cfg, CONFIG_PATH)
-        except Exception:
-            pass
-        self._schedule(self._on_connected)
+            if session.start():
+                try:
+                    save_config(session.config, CONFIG_PATH)
+                except Exception:
+                    pass
+                self._schedule(self._on_connected)
+                session.wait()
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            try:
+                session.close()
+            except Exception as exc:
+                error = f"Cleanup failed: {exc}"
+            failures = session.failures()
+            if failures:
+                error = error or "; ".join(failures)
+            self._schedule(self._session_finished, session, error)
 
     def _do_stop(self) -> None:
         self._conn_btn.config_btn(text="Stopping…", bg=C_YELLOW, disabled=True)
         self._set_status("Stopping…", C_YELLOW, pulse=True)
-        threading.Thread(target=self._stop_thread, daemon=True).start()
+        if self._session is not None:
+            self._session.request_stop()
 
-    def _stop_thread(self) -> None:
-        if self._connector:
-            if self._clear_screen_var.get():
-                restore_kindle(self._connector)
-            self._connector.stop()
-            self._connector = None
+    def _session_finished(self, session, error) -> None:
         self._running = False
-        self._schedule(self._on_disconnected)
+        if not session.closed:
+            # Do not allow another session while old workers may still own input.
+            self._set_status("Cleanup incomplete — restart required", C_RED)
+            self._conn_btn.config_btn(text="Cleanup incomplete", bg=C_RED, disabled=True)
+            log.error("%s", error)
+            self._closing = False
+            self._cleanup_incomplete = True
+            return
+        self._session = None
+        self._refresh_patch_buttons()
+        if self._closing:
+            self._finish_close()
+        elif error:
+            self._on_connect_failed(error)
+        else:
+            self._on_disconnected()
 
     def _on_connected(self) -> None:
+        if self._closing:
+            return
+        self._running = True
         host = self._cfg.kindle.host
         self._set_status(f"Connected  ·  {host}", C_GREEN)
         self._conn_btn.config_btn(text="Disconnect",
@@ -836,17 +937,28 @@ class KindleTabletApp(tk.Tk):
     # ── close ─────────────────────────────────────────────────────────────────
 
     def _on_close(self) -> None:
-        if self._running:
-            if not messagebox.askyesno("Quit?",
-                                       "Kindle Tablet is connected.\nDisconnect and quit?"):
+        if self._patch_busy:
+            messagebox.showinfo("Rotation patch", "A patch operation is in progress. Please retry after it finishes.")
+            return
+        if self._cleanup_incomplete:
+            if messagebox.askyesno("Quit?", "Cleanup is incomplete. Quit anyway?"):
+                self._finish_close()
+            return
+        if self._session is not None:
+            if not messagebox.askyesno("Quit?", "Disconnect and quit?"):
                 return
+            self._closing = True
             self._do_stop()
+            return
+        self._finish_close()
+
+    def _finish_close(self) -> None:
         try:
             save_config(self._collect_config(), CONFIG_PATH)
         except Exception:
             pass
         self._stop_pulse()
-        self.after(500, self.destroy)
+        self.destroy()
 
     # ── tray ──────────────────────────────────────────────────────────────────
 

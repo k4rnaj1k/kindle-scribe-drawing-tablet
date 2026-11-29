@@ -8,12 +8,11 @@ and injects them as tablet input on the host machine.
 
 import argparse
 import gc
-import json
 import logging
-import math
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 # Disable cyclic GC to avoid periodic pauses during pen streaming.
@@ -21,64 +20,16 @@ from pathlib import Path
 # is sufficient for cleanup.
 gc.disable()
 
-from .config import Config, KindleConfig, TabletConfig
+from .config import (Config, KindleConfig, TabletConfig, CONFIG_PATH,
+                     load_config, save_config, validate_tablet)
+from .calibration import Calibration, DeviceCapabilities
 from .connector import KindleConnector
-from .events import ControlCode, PenState, SHORTCUT_UNDO, SHORTCUT_REDO, \
+from .session import TabletSession
+from .koreader_screen import ScreenLease, RENEW_SECONDS
+from .events import ControlCode, PenFrame, SHORTCUT_UNDO, SHORTCUT_REDO, \
     SHORTCUT_BRUSH_SMALLER, SHORTCUT_BRUSH_BIGGER, SHORTCUT_SAVE, SHORTCUT_SLASH
 
 log = logging.getLogger("kindle_tablet")
-
-CONFIG_PATH = Path.home() / ".config" / "kindle-tablet" / "config.json"
-
-
-def load_config(path: Path) -> Config:
-    """Load config from JSON file, or return defaults."""
-    if not path.exists():
-        log.info("No config file found at %s, using defaults.", path)
-        return Config()
-
-    with open(path) as f:
-        data = json.load(f)
-
-    kindle = KindleConfig(**data.get("kindle", {}))
-    tablet = TabletConfig(**data.get("tablet", {}))
-    cfg = Config(
-        kindle=kindle,
-        tablet=tablet,
-        mode=data.get("mode", "ssh"),
-        pen_device=data.get("pen_device", ""),
-    )
-    return cfg
-
-
-def save_config(cfg: Config, path: Path) -> None:
-    """Save config to JSON file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = {
-        "kindle": {
-            "host": cfg.kindle.host,
-            "port": cfg.kindle.port,
-            "username": cfg.kindle.username,
-            "password": cfg.kindle.password,
-            "key_path": cfg.kindle.key_path,
-            "stream_port": cfg.kindle.stream_port,
-        },
-        "tablet": {
-            "kindle_max_x": cfg.tablet.kindle_max_x,
-            "kindle_max_y": cfg.tablet.kindle_max_y,
-            "kindle_max_pressure": cfg.tablet.kindle_max_pressure,
-            "kindle_max_tilt": cfg.tablet.kindle_max_tilt,
-            "screen_region": list(cfg.tablet.screen_region),
-            "pressure_curve": cfg.tablet.pressure_curve,
-            "enable_tilt": cfg.tablet.enable_tilt,
-        },
-        "mode": cfg.mode,
-        "pen_device": cfg.pen_device,
-    }
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-    log.info("Config saved to %s", path)
-
 
 def create_input_backend():
     """Create the platform-specific input backend."""
@@ -95,124 +46,73 @@ def create_input_backend():
 class TabletHandler:
     """Translates Kindle pen/touch events to host input."""
 
-    def __init__(self, config: Config, backend):
+    def __init__(self, config: Config, backend,
+                 capabilities: DeviceCapabilities | None = None):
         self.config = config
         self.backend = backend
         self._pen_was_touching = False
         self._pen_was_button1 = False
-        # Store original axis limits for rotation
-        self._original_max_x = config.tablet.kindle_max_x
-        self._original_max_y = config.tablet.kindle_max_y
-        self._rotation = 0  # 0 = portrait, 90 = landscape
+        self._pen_was_in_range = False
+        self._last_position = (0.0, 0.0)
+        self._capabilities = (capabilities if capabilities is not None
+                              else DeviceCapabilities.from_config(config.tablet))
+        self._rotation = 0
         self._compute_mapping()
 
     def _compute_mapping(self) -> None:
-        """Precompute aspect-ratio-preserving mapping parameters.
-
-        Maps the Kindle's full digitizer area to the host screen while
-        maintaining proportions (like Wacom 'force proportions' mode).
-        """
-        tc = self.config.tablet
-        kw = tc.kindle_max_x
-        kh = tc.kindle_max_y
-
-        # Screen region in pixels
-        rx, ry, rw, rh = tc.screen_region
-        region_x = rx * self.backend.screen_width
-        region_y = ry * self.backend.screen_height
-        region_w = rw * self.backend.screen_width
-        region_h = rh * self.backend.screen_height
-
-        kindle_aspect = kw / kh
-        region_aspect = region_w / region_h if region_h > 0 else 1.0
-
-        if kindle_aspect < region_aspect:
-            # Kindle is taller relative to width -- height fills region
-            mapped_h = region_h
-            mapped_w = region_h * kindle_aspect
-        else:
-            # Kindle is wider -- width fills region
-            mapped_w = region_w
-            mapped_h = region_w / kindle_aspect
-
-        self._map_offset_x = region_x + (region_w - mapped_w) / 2
-        self._map_offset_y = region_y + (region_h - mapped_h) / 2
-        self._map_scale_x = mapped_w / kw if kw > 0 else 1.0
-        self._map_scale_y = mapped_h / kh if kh > 0 else 1.0
-
+        self._calibration = Calibration.build(self.config.tablet, self._capabilities,
+                                              self.backend.screen_width, self.backend.screen_height,
+                                              self._rotation)
+        c = self._calibration
         log.info("Mapping: kindle %dx%d -> %.0fx%.0f px (offset %.0f,%.0f, scale %.4f)",
-                 kw, kh, mapped_w, mapped_h,
-                 self._map_offset_x, self._map_offset_y, self._map_scale_x)
+                 c.width, c.height, c.width * c.scale, c.height * c.scale,
+                 c.offset_x, c.offset_y, c.scale)
 
     def map_coords(self, kindle_x: int, kindle_y: int) -> tuple[float, float]:
-        """Map Kindle digitizer coordinates to host screen coordinates.
-
-        Uses aspect-ratio-preserving mapping so pen movement is uniform
-        in all directions (like a real drawing tablet).
-        Applies rotation transform when in landscape mode.
-        """
-        if self._rotation == 90:
-            # 90° CW: new_x = y, new_y = max_x - x (same as old daemon transform)
-            kindle_x, kindle_y = kindle_y, self._original_max_x - kindle_x
-
-        x = self._map_offset_x + kindle_x * self._map_scale_x
-        y = self._map_offset_y + kindle_y * self._map_scale_y
-        return x, y
+        return self._calibration.map_coords(kindle_x, kindle_y)
 
     def map_pressure(self, raw_pressure: int, touching: bool = False) -> float:
-        """Map raw pressure to 0.0-1.0 with curve applied.
-
-        When touching, clamps to a minimum floor so Krita registers the stroke.
-        """
-        tc = self.config.tablet
-        normalized = raw_pressure / tc.kindle_max_pressure
-        pressure = math.pow(max(normalized, 0.0), tc.pressure_curve)
-        if touching and pressure < tc.pressure_floor:
-            pressure = tc.pressure_floor
-        return pressure
+        return self._calibration.map_pressure(raw_pressure, touching)
 
     def map_tilt(self, raw_tilt: int) -> float:
-        """Map raw tilt to -1.0 to 1.0."""
-        tc = self.config.tablet
-        return raw_tilt / tc.kindle_max_tilt
+        return self._calibration.map_tilt(raw_tilt)
 
-    def on_pen(self, pen: PenState) -> None:
+    def on_pen(self, pen: PenFrame) -> None:
         """Handle a pen state update."""
+        self._last_position = self.map_coords(pen.x, pen.y)
         if not pen.in_range:
-            # Pen left proximity entirely - send leave so macOS clears the device
-            if self._pen_was_touching:
-                x, y = self.map_coords(pen.x, pen.y)
-                self._pen_was_touching = False
+            # Ordinary proximity exit preserves the existing backend contract.
+            x, y = self._last_position
             if self._pen_was_button1:
-                x, y = self.map_coords(pen.x, pen.y)
                 self.backend.button_up(x, y)
                 self._pen_was_button1 = False
-            x, y = self.map_coords(pen.x, pen.y)
             if hasattr(self.backend, "pen_leave"):
                 self.backend.pen_leave(x, y)
             else:
                 self.backend.pen_up(x, y)
+            self._pen_was_touching = False
+            self._pen_was_in_range = False
             return
 
-        x, y = self.map_coords(pen.x, pen.y)
+        self._pen_was_in_range = True
+        x, y = self._last_position
         pressure = self.map_pressure(pen.pressure, touching=pen.touching)
-        tilt_x = self.map_tilt(pen.tilt_x) if self.config.tablet.enable_tilt else 0.0
-        tilt_y = self.map_tilt(pen.tilt_y) if self.config.tablet.enable_tilt else 0.0
+        tilt_x, tilt_y = self._calibration.map_tilt_pair(pen.tilt_x, pen.tilt_y)
         eraser = pen.eraser
 
         # Handle stylus button (right-click)
         if pen.button1 and not self._pen_was_button1:
-            self.backend.button_down(x, y)
             self._pen_was_button1 = True
+            self.backend.button_down(x, y)
         elif not pen.button1 and self._pen_was_button1:
             self.backend.button_up(x, y)
             self._pen_was_button1 = False
 
         # Handle pen touch (left-click / draw)
         if pen.touching and not self._pen_was_touching:
+            self._pen_was_touching = True
             if hasattr(self.backend, "pen_down"):
                 self.backend.pen_down(x, y, pressure, tilt_x, tilt_y, eraser)
-            self._pen_was_touching = True
         elif not pen.touching and self._pen_was_touching:
             self.backend.pen_up(x, y)
             self._pen_was_touching = False
@@ -223,20 +123,10 @@ class TabletHandler:
     def on_control(self, code: int, value: int) -> None:
         """Handle a control message (rotation change, shortcut, etc.) from tablet-ui."""
         if code == ControlCode.CTRL_ROTATION:
+            if value not in (0, 90, 180, 270):
+                log.warning("Ignoring unsupported rotation: %s", value)
+                return
             self._rotation = value
-            tc = self.config.tablet
-            if value == 90:
-                # Landscape: swap effective dimensions for aspect ratio mapping
-                tc.kindle_max_x = self._original_max_y
-                tc.kindle_max_y = self._original_max_x
-                log.info("Rotation: landscape (effective %dx%d)",
-                         tc.kindle_max_x, tc.kindle_max_y)
-            else:
-                # Portrait: restore original
-                tc.kindle_max_x = self._original_max_x
-                tc.kindle_max_y = self._original_max_y
-                log.info("Rotation: portrait (effective %dx%d)",
-                         tc.kindle_max_x, tc.kindle_max_y)
             self._compute_mapping()
         elif code == ControlCode.CTRL_SHORTCUT:
             shortcut_names = {
@@ -254,52 +144,154 @@ class TabletHandler:
             else:
                 log.warning("Backend does not support send_shortcut()")
         elif code == ControlCode.CTRL_DISCONNECT:
-            log.info("Tablet daemon disconnected")
+            self.release_input()
+
+    def release_input(self) -> None:
+        """Called by the output owner, never concurrently with on_pen()."""
+        x, y = self._last_position
+        # Try both independent releases even if the backend fails one of them.
+        try:
+            if self._pen_was_button1:
+                self.backend.button_up(x, y)
+                self._pen_was_button1 = False
+        finally:
+            if self._pen_was_in_range or self._pen_was_touching:
+                if hasattr(self.backend, "pen_leave"):
+                    self.backend.pen_leave(x, y)
+                elif self._pen_was_touching:
+                    self.backend.pen_up(x, y)
+                self._pen_was_touching = False
+                self._pen_was_in_range = False
 
 
-def setup_kindle_tablet_mode(connector: KindleConnector) -> None:
-    """Set up the Kindle for tablet mode - stop framework, clear screen, show UI."""
+# In the manual clear-screen fallback only, seed the existing native rotation
+# file before changing the screen. KOReader's rotation direction is reversed.
+# The deployed native application retains complete ownership of its own state.
+_TABLET_MODE_PROBE = """\
+if test -x /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh; then
+    echo ok
+elif [ -f /mnt/us/koreader/patches/2-tablet-screen.lua ] && ! pidof tablet-ui >/dev/null 2>&1; then
+    echo koreader-screen
+elif [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ] &&
+     [ -f /tmp/koreader-rotation ] && ! pidof tablet-ui >/dev/null 2>&1; then
+    case "$(cat /tmp/koreader-rotation 2>/dev/null)" in
+        0) angle=0 ;;
+        90) angle=270 ;;
+        180) angle=180 ;;
+        270) angle=90 ;;
+        *) angle= ;;
+    esac
+    if [ -n "$angle" ] && printf '%s\\n' "$angle" > /tmp/tablet-rotation; then
+        printf 'rotation:%s\\n' "$angle"
+    fi
+fi
+"""
+
+
+def setup_kindle_tablet_mode(connector: KindleConnector) -> bool:
+    """Select native tablet mode, KOReader overlay, or the legacy fallback."""
     try:
         ssh = connector._ssh
         if ssh:
             # Use the tablet-mode.sh script if deployed, otherwise do it manually
-            _, stdout, _ = ssh.exec_command(
-                "test -x /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh && echo ok"
-            )
-            if stdout.read().decode().strip() == "ok":
+            _, stdout, _ = ssh.exec_command(_TABLET_MODE_PROBE)
+            result = stdout.read().decode().strip()
+            if result == "ok":
                 ssh.exec_command(
                     "/mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh start &"
                 )
                 log.info("Started tablet mode via KUAL extension script.")
+            elif result == "koreader-screen":
+                # Record the lease before requesting it, including partial setup.
+                connector._screen_lease = ScreenLease()
+                connector._screen_lease.start(ssh)
+                connector._native_rotation = False
+                log.info("KOReader blank screen acknowledged.")
             else:
                 # Manual fallback: stop framework and clear screen
+                if result.startswith("rotation:"):
+                    log.info("Initial clear-screen rotation from KOReader: %s",
+                             result[len("rotation:"):])
                 ssh.exec_command("stop lab126_gui 2>/dev/null")
                 ssh.exec_command(
                     "lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>/dev/null"
                 )
-                import time
                 time.sleep(1)
                 ssh.exec_command("eips -c")
                 ssh.exec_command('eips 5 20 "Tablet mode active"')
                 ssh.exec_command('eips 5 22 "Press Ctrl+C on host to exit"')
                 log.info("Kindle framework stopped, screen cleared.")
+            return True
     except Exception as e:
         log.warning("Could not set up tablet mode on Kindle: %s", e)
+    return False
 
 
-def restore_kindle(connector: KindleConnector) -> None:
-    """Restore the Kindle UI after tablet mode."""
+# Keep the original recovery commands, but don't invoke a missing extension.
+# A running framework is also a successful restart (e.g. native stop did it).
+# Attempt each recovery step even if the preceding step failed.
+_RESTORE_COMMAND = """\
+result=0
+if [ -x /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh ]; then
+    /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh stop || result=1
+fi
+start lab126_gui || status lab126_gui | grep -q 'start/running' || result=2
+lipc-set-prop com.lab126.pillow disableEnablePillow enable || result=3
+exit "$result"
+"""
+_RESTORE_TIMEOUT = 15.0
+
+
+def restore_kindle(connector: KindleConnector) -> bool:
+    """Wait for remote recovery before the session owner closes SSH."""
     try:
         ssh = connector._ssh
         if ssh:
-            ssh.exec_command(
-                "/mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh stop 2>/dev/null; "
-                "start lab126_gui 2>/dev/null; "
-                "lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null"
+            if connector._screen_lease is not None:
+                connector._screen_lease.stop(ssh)
+                log.info("KOReader blank screen closed.")
+                return True
+            # Redirect output: a native helper may inherit its parent's file
+            # descriptors, and recovery must not block on reading stream EOF.
+            _, stdout, _ = ssh.exec_command(
+                "{\n" + _RESTORE_COMMAND + "} >/dev/null 2>&1",
+                timeout=_RESTORE_TIMEOUT,
             )
-            log.info("Kindle UI restored.")
+            channel = stdout.channel
+            try:
+                deadline = time.monotonic() + _RESTORE_TIMEOUT
+                while not channel.exit_status_ready():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Kindle UI restoration did not finish")
+                    time.sleep(min(0.05, remaining))
+                status = channel.recv_exit_status()
+                if status != 0:
+                    step = {1: "native tablet stop", 2: "framework restart",
+                            3: "Pillow re-enable"}.get(status, "unknown or missing exit status")
+                    log.warning("Kindle UI restoration failed: %s (remote exit %s)",
+                                step, status)
+                    return False
+            finally:
+                channel.close()
+            log.info("Kindle UI restoration command completed.")
+            return True
     except Exception as e:
         log.warning("Could not restore Kindle UI: %s", e)
+    return False
+
+
+def create_session(cfg: Config, clear_screen=False) -> TabletSession:
+    connector = KindleConnector(cfg, native_rotation=clear_screen)
+
+    def renew_screen():
+        if connector._screen_lease is not None:
+            connector._screen_lease.renew(connector._ssh)
+
+    return TabletSession(cfg, connector, create_input_backend, TabletHandler,
+                         setup_kindle_tablet_mode, restore_kindle, clear_screen,
+                         heartbeat=renew_screen if clear_screen else None,
+                         heartbeat_interval=RENEW_SECONDS)
 
 
 def main() -> None:
@@ -354,80 +346,62 @@ def main() -> None:
     if args.pressure_curve is not None:
         cfg.tablet.pressure_curve = args.pressure_curve
 
+    try:
+        validate_tablet(cfg.tablet)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if args.save_config:
         save_config(cfg, args.config)
 
-    # Connect to Kindle
-    connector = KindleConnector(cfg)
-    try:
-        connector.connect()
-    except Exception as e:
-        log.error("Failed to connect to Kindle: %s", e)
-        sys.exit(1)
-
-    # List devices mode
+    # Device listing does not acquire drawing-session resources.
     if args.list_devices:
-        devices = connector.detect_devices()
-        print("\nInput devices on Kindle:")
-        for evname, devname in devices.items():
-            print(f"  /dev/input/{evname} -> {devname}")
-        connector.stop()
+        connector = KindleConnector(cfg)
+        try:
+            connector.connect()
+            devices = connector.detect_devices()
+            print("\nInput devices on Kindle:")
+            for evname, devname in devices.items():
+                print(f"  /dev/input/{evname} -> {devname}")
+        except Exception as e:
+            log.error("Could not list devices: %s", e)
+            sys.exit(1)
+        finally:
+            connector.stop()
         return
 
-    # Set up tablet mode on Kindle
-    if args.clear_screen:
-        setup_kindle_tablet_mode(connector)
-
-    # Create input backend
-    try:
-        backend = create_input_backend()
-    except Exception as e:
-        log.error("Failed to create input backend: %s", e)
-        connector.stop()
-        sys.exit(1)
-
-    # Create handler
-    handler = TabletHandler(cfg, backend)
-
-    # Wire up callbacks
-    connector.on_pen = handler.on_pen
-    connector.on_control = handler.on_control
-
-    # Start streaming
-    stop_event = threading.Event()
+    session = create_session(cfg, args.clear_screen)
 
     def on_signal(signum, frame):
-        log.info("Shutting down...")
-        stop_event.set()
+        session.request_stop()
 
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
+    status = 0
     try:
-        connector.start_streaming()
-
-        # Refresh handler's original axis limits now that device caps are read
-        handler._original_max_x = cfg.tablet.kindle_max_x
-        handler._original_max_y = cfg.tablet.kindle_max_y
-        handler._compute_mapping()
-
-        print("\n  Kindle Tablet active!")
-        print(f"  Mode: {cfg.mode} | Pen: {cfg.pen_device}")
-        print("  Press Ctrl+C to stop.\n")
-
-        # Save config with auto-detected values
-        if args.save_config:
-            save_config(cfg, args.config)
-
-        stop_event.wait()
+        if session.start():
+            print("\n  Kindle Tablet active!")
+            print(f"  Mode: {cfg.mode} | Pen: {session.connector.pen_device}")
+            print("  Press Ctrl+C to stop.\n")
+            if args.save_config:
+                save_config(cfg, args.config)
+            session.wait()
     except Exception as e:
         log.error("Error: %s", e)
+        status = 1
     finally:
-        # Restore the Kindle UI if we set up tablet mode
-        if args.clear_screen:
-            restore_kindle(connector)
-        connector.stop()
-        print("Kindle Tablet stopped.")
+        try:
+            session.close()
+        except Exception as e:
+            log.error("Session cleanup failed: %s", e)
+            status = 1
+        for reason in session.failures():
+            log.error("Session failed: %s", reason)
+            status = 1
+        print("Kindle Tablet stopped." if session.closed else "Kindle Tablet cleanup incomplete.")
+    if status:
+        sys.exit(status)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ The Kindle Scribe runs 32-bit ARM Linux, so struct input_event is 16 bytes:
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Literal, Tuple, Union
 
 # 32-bit ARM: struct input_event = 16 bytes
 # 64-bit ARM: struct input_event = 24 bytes
@@ -86,6 +87,26 @@ class PenState:
     dirty: bool = False     # has state changed since last sync?
 
 
+@dataclass(frozen=True)
+class PenFrame:
+    """Immutable physical pen state captured at a completed SYN_REPORT."""
+    x: int = 0
+    y: int = 0
+    pressure: int = 0
+    tilt_x: int = 0
+    tilt_y: int = 0
+    distance: int = 0
+    in_range: bool = False
+    touching: bool = False
+    button1: bool = False
+    button2: bool = False
+    eraser: bool = False
+
+
+# Tuple shapes are also the connector's existing queue/callback contract.
+ParsedEvent = Union[Tuple[Literal["pen"], PenFrame], Tuple[Literal["control"], int, int]]
+
+
 class EventParser:
     """Parses raw Linux input events and maintains pen/touch state."""
 
@@ -104,12 +125,12 @@ class EventParser:
     def event_size(self) -> int:
         return self._size
 
-    def feed(self, data: bytes) -> list[str | tuple]:
-        """Feed raw bytes and return list of completed event types.
+    def feed(self, data: bytes) -> list[ParsedEvent]:
+        """Return completed events in wire order, independent of recv boundaries.
 
-        Returns a list of event names when a SYN_REPORT is received:
-        - "pen" if pen state changed
-        - ("control", code, value) for control messages
+        Pen events are ("pen", PenFrame) snapshots captured at SYN_REPORT.
+        Control events are ("control", code, value). Incomplete records stay
+        buffered; previously returned events never reference mutable parser state.
         """
         self._buffer.extend(data)
         results = []
@@ -130,7 +151,7 @@ class EventParser:
 
         return results
 
-    def _process_event(self, ev_type: int, ev_code: int, ev_value: int) -> str | tuple | None:
+    def _process_event(self, ev_type: int, ev_code: int, ev_value: int) -> ParsedEvent | None:
         # Control messages (type 0xFF)
         if ev_type == EV_CONTROL:
             return ("control", ev_code, ev_value)
@@ -139,7 +160,13 @@ class EventParser:
             if ev_code == SynCode.SYN_REPORT:
                 if self.pen.dirty:
                     self.pen.dirty = False
-                    return "pen"
+                    p = self.pen
+                    return ("pen", PenFrame(
+                        x=p.x, y=p.y, pressure=p.pressure,
+                        tilt_x=p.tilt_x, tilt_y=p.tilt_y, distance=p.distance,
+                        in_range=p.in_range, touching=p.touching,
+                        button1=p.button1, button2=p.button2, eraser=p.eraser,
+                    ))
             return None
 
         if ev_type == EventType.EV_ABS:
