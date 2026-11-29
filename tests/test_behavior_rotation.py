@@ -10,6 +10,7 @@ from kindle_tablet.connector import (KindleConnector, ROTATION_PROBE,
                                      NATIVE_ROTATION_READ, NATIVE_ROTATION_MONITOR,
                                      KOREADER_ROTATION_MONITOR)
 from kindle_tablet.events import ControlCode
+from kindle_tablet.main import _TABLET_MODE_PROBE, setup_kindle_tablet_mode
 from tests.behavior_support import (config_for, handler_for, pen, queued,
                                     ScriptedChannel, ScriptedSSH)
 
@@ -130,3 +131,63 @@ class RotationTests(unittest.TestCase):
                       f'2) rm {ko} ;; 3) rm {patch_file} ;; esac; }}; ')
             self.assertEqual(subprocess.check_output(['sh', '-c', prefix + command], timeout=5),
                              b'270\n0\n\n')
+
+    def test_clear_screen_seed_uses_native_monitor_and_preserves_direction(self):
+        c = KindleConnector(config_for(), native_rotation=True)
+        channel = ScriptedChannel([b'90\n0\n'])
+        # The setup probe has already seeded the native file. Its initial read
+        # returns the translated angle; subsequent native events are unchanged.
+        c._ssh = ScriptedSSH(channel, [b'rotation:90\n'])
+        with patch('time.sleep'):
+            self.assertTrue(setup_kindle_tablet_mode(c))
+        self.assertEqual(c._ssh.commands[0], _TABLET_MODE_PROBE)
+        self.assertIn('stop lab126_gui', c._ssh.commands[1])
+        c._ssh.responses.append(b'90\n')
+        c._running = True
+        c._rotation_monitor_loop()
+        self.assertEqual(c._ssh.commands[-1], NATIVE_ROTATION_READ)
+        self.assertEqual(channel.commands, [NATIVE_ROTATION_MONITOR])
+        self.assertEqual(queued(c), [('control', ControlCode.CTRL_ROTATION, a)
+                                     for a in (90, 0)])
+
+    def test_clear_screen_probe_seeds_only_manual_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher, patch_file, ko, native = (root / name for name in
+                                                ('launcher', 'patch.lua', 'ko', 'native'))
+            command = _TABLET_MODE_PROBE
+            for old, new in [('/mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh', launcher),
+                             ('/mnt/us/koreader/patches/2-tablet-rotation.lua', patch_file),
+                             ('/tmp/koreader-rotation', ko), ('/tmp/tablet-rotation', native)]:
+                command = command.replace(old, str(new))
+
+            def probe(native_active=False):
+                prefix = 'pidof() { return ' + ('0' if native_active else '1') + '; }; '
+                return subprocess.check_output(['sh', '-c', prefix + command], timeout=5)
+
+            native.write_text('180\n')
+            self.assertEqual(probe(), b'')
+            self.assertEqual(native.read_text(), '180\n')
+            patch_file.touch()
+            self.assertEqual(probe(), b'')
+            self.assertEqual(native.read_text(), '180\n')
+            for raw, expected in [(0, 0), (90, 270), (180, 180), (270, 90)]:
+                with self.subTest(raw=raw):
+                    ko.write_text(f'{raw}\n')
+                    self.assertEqual(probe(), f'rotation:{expected}\n'.encode())
+                    self.assertEqual(native.read_text(), f'{expected}\n')
+            for invalid in ('', '45\n', 'bad\n', '0\n90\n'):
+                ko.write_text(invalid)
+                self.assertEqual(probe(), b'')
+                self.assertEqual(native.read_text(), '90\n')
+            ko.write_text('0\n')
+            self.assertEqual(probe(native_active=True), b'')
+            self.assertEqual(native.read_text(), '90\n')
+            launcher.touch()
+            launcher.chmod(0o755)
+            self.assertEqual(probe(), b'ok\n')
+            self.assertEqual(native.read_text(), '90\n')
+            launcher.unlink()
+            patch_file.unlink()
+            self.assertEqual(probe(), b'')
+            self.assertEqual(native.read_text(), '90\n')

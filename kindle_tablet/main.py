@@ -162,22 +162,46 @@ class TabletHandler:
                 self._pen_was_in_range = False
 
 
+# In the manual clear-screen fallback only, seed the existing native rotation
+# file before changing the screen. KOReader's rotation direction is reversed.
+# The deployed native application retains complete ownership of its own state.
+_TABLET_MODE_PROBE = """\
+if test -x /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh; then
+    echo ok
+elif [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ] &&
+     [ -f /tmp/koreader-rotation ] && ! pidof tablet-ui >/dev/null 2>&1; then
+    case "$(cat /tmp/koreader-rotation 2>/dev/null)" in
+        0) angle=0 ;;
+        90) angle=270 ;;
+        180) angle=180 ;;
+        270) angle=90 ;;
+        *) angle= ;;
+    esac
+    if [ -n "$angle" ] && printf '%s\\n' "$angle" > /tmp/tablet-rotation; then
+        printf 'rotation:%s\\n' "$angle"
+    fi
+fi
+"""
+
+
 def setup_kindle_tablet_mode(connector: KindleConnector) -> bool:
     """Set up the Kindle for tablet mode - stop framework, clear screen, show UI."""
     try:
         ssh = connector._ssh
         if ssh:
             # Use the tablet-mode.sh script if deployed, otherwise do it manually
-            _, stdout, _ = ssh.exec_command(
-                "test -x /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh && echo ok"
-            )
-            if stdout.read().decode().strip() == "ok":
+            _, stdout, _ = ssh.exec_command(_TABLET_MODE_PROBE)
+            result = stdout.read().decode().strip()
+            if result == "ok":
                 ssh.exec_command(
                     "/mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh start &"
                 )
                 log.info("Started tablet mode via KUAL extension script.")
             else:
                 # Manual fallback: stop framework and clear screen
+                if result.startswith("rotation:"):
+                    log.info("Initial clear-screen rotation from KOReader: %s",
+                             result[len("rotation:"):])
                 ssh.exec_command("stop lab126_gui 2>/dev/null")
                 ssh.exec_command(
                     "lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>/dev/null"
