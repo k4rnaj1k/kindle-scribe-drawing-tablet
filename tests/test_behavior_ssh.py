@@ -5,12 +5,12 @@ from contextlib import contextmanager
 
 from kindle_tablet.connector import KindleConnector
 from tests.behavior_support import config_for, handler_for, join_workers, names, report_paced, wait_for_session
-from tests.kindle_stub import Digitizer, KindleStub
+from tests.kindle_stub import Digitizer, KindleStub, KOREADER_COMMAND
 
 
 @contextmanager
-def session():
-    with KindleStub() as stub:
+def session(koreader_angle=None):
+    with KindleStub(koreader_angle=koreader_angle) as stub:
         cfg = config_for(stub.port)
         connector = KindleConnector(cfg)
         try:
@@ -79,6 +79,29 @@ class SSHBehaviorTests(unittest.TestCase):
             r.wait_for_count(3)
             self.assertEqual([call.args for call in r.calls[1:]], [(1,), (2,)])
             self.assertEqual(names(r), ['move', 'shortcut', 'shortcut'])
+
+    def test_koreader_landscape_at_start_and_live_reverse_landscape(self):
+        import time
+        with session(koreader_angle=270) as (stub, r, c):
+            self.assertIn(KOREADER_COMMAND, stub.commands)
+            d = Digitizer()
+            stub.send(d.report(in_range=True, x=0, y=0))
+            r.wait_for_count(1)
+            # Initial KOReader 270 maps to native 90; first frame must
+            # already be landscape, bottom-left of the drawing area.
+            self.assertAlmostEqual(r.calls[0].args[0], 240, delta=.1)
+            self.assertAlmostEqual(r.calls[0].args[1], 1080)
+            stub.send_monitor('rotation', b'9')
+            stub.send_monitor('rotation', b'0\n90\n')
+            deadline = time.monotonic() + 5
+            while c.on_pen.__self__._calibration.rotation != 270:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('KOReader rotation was not processed')
+                time.sleep(.001)
+            stub.send(d.report(x=15725, y=20966))
+            r.wait_for_count(2)
+            self.assertAlmostEqual(r.calls[1].args[0], 240, delta=.1)
+            self.assertAlmostEqual(r.calls[1].args[1], 1080)
 
     def test_burst_strokes_over_real_ssh_preserve_all_contact_samples(self):
         with session() as (stub, r, c):

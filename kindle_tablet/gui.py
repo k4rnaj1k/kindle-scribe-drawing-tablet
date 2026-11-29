@@ -26,6 +26,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .config import Config, KindleConfig
+from .koreader_patch import change_rotation_patch
 from .main import (
     CONFIG_PATH,
     create_session,
@@ -253,6 +254,8 @@ class KindleTabletApp(tk.Tk):
         self._closing = False
         self._cleanup_incomplete = False
         self._running = False
+        self._patch_busy = False
+        self._patch_results = queue.Queue()
         self._log_queue: queue.Queue = queue.Queue()
         self._tray_icon = None
         self._pulse_job = None
@@ -501,6 +504,22 @@ class KindleTabletApp(tk.Tk):
                               variable=self._clear_screen_var)
         chk.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 2))
 
+        lbl("KOReader rotation publisher", 7, 0, colspan=3)
+        patch_row = tk.Frame(parent, bg=C_BG)
+        patch_row.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        self._install_patch_btn = ttk.Button(
+            patch_row, text="Install rotation patch",
+            command=lambda: self._change_rotation_patch(True))
+        self._install_patch_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self._remove_patch_btn = ttk.Button(
+            patch_row, text="Remove rotation patch",
+            command=lambda: self._change_rotation_patch(False))
+        self._remove_patch_btn.pack(side=tk.LEFT)
+        tk.Label(parent, text="Restart KOReader after changing the patch.",
+                 bg=C_BG, fg=C_TEXT_DIM, font=FONT_SMALL,
+                 anchor="w").grid(row=9, column=0, columnspan=3, sticky="w")
+
+
     # ── Tablet fields ─────────────────────────────────────────────────────────
 
     def _build_tablet_fields(self, parent: tk.Frame) -> None:
@@ -718,6 +737,83 @@ class KindleTabletApp(tk.Tk):
             self.after_cancel(self._pulse_job)
             self._pulse_job = None
 
+    # ── KOReader rotation patch maintenance ──────────────────────────────────
+
+    def _refresh_patch_buttons(self) -> None:
+        state = (tk.DISABLED if self._patch_busy or self._session is not None
+                 or self._closing or self._cleanup_incomplete else tk.NORMAL)
+        self._install_patch_btn.configure(state=state)
+        self._remove_patch_btn.configure(state=state)
+
+    def _change_rotation_patch(self, install: bool) -> None:
+        if self._patch_busy or self._session is not None or self._closing or self._cleanup_incomplete:
+            return
+        # Snapshot only SSH fields on the Tk thread, not unrelated tablet settings.
+        try:
+            kindle = KindleConfig(
+                host=self._host_var.get().strip(),
+                port=int(self._port_var.get()),
+                username=self._user_var.get().strip(),
+                password=self._pass_var.get(),
+                key_path=self._key_var.get().strip(),
+            )
+            if not kindle.host or not kindle.username or not 1 <= kindle.port <= 65535:
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror("Invalid SSH settings", "Enter a host, username and port from 1 to 65535.")
+            return
+        if not install and not messagebox.askyesno(
+                "Remove rotation patch?",
+                f"Remove the KOReader rotation patch and its state file from {kindle.host}?\n"
+                "Restart KOReader afterward to unload it."):
+            return
+        self._patch_busy = True
+        self._refresh_patch_buttons()
+        self._conn_btn.config_btn(disabled=True)
+        log.info("%s KOReader rotation patch on %s:%d…",
+                 "Installing" if install else "Removing", kindle.host, kindle.port)
+        try:
+            threading.Thread(target=self._rotation_patch_worker,
+                             args=(kindle, install), daemon=True,
+                             name="koreader-patch").start()
+        except Exception as exc:
+            self._rotation_patch_finished(install, str(exc), False)
+            return
+        self.after(100, self._poll_patch_result)
+
+    def _rotation_patch_worker(self, kindle: KindleConfig, install: bool) -> None:
+        # Worker never touches Tk or the active drawing session.
+        try:
+            result = change_rotation_patch(kindle, install)
+        except Exception as exc:
+            self._patch_results.put((install, str(exc), False))
+        else:
+            self._patch_results.put((install, result, True))
+
+    def _poll_patch_result(self) -> None:
+        try:
+            result = self._patch_results.get_nowait()
+        except queue.Empty:
+            self.after(100, self._poll_patch_result)
+            return
+        self._rotation_patch_finished(*result)
+
+    def _rotation_patch_finished(self, install: bool, message: str, success: bool) -> None:
+        self._patch_busy = False
+        self._refresh_patch_buttons()
+        self._conn_btn.config_btn(disabled=False)
+        if success:
+            log.info("%s Restart KOReader and its SSH server.", message)
+            messagebox.showinfo("KOReader rotation patch", message +
+                                "\n\nRestart KOReader, then start its SSH server again." +
+                                ("\nConnect in SSH mode with Clear Kindle screen unchecked to follow KOReader orientation."
+                                 if install else "\nUntil restart, the running patch may recreate its state file."))
+        else:
+            log.error("Rotation patch operation failed: %s", message)
+            messagebox.showerror("Rotation patch operation failed", message +
+                                 "\n\nEnsure KOReader SSH is running and its host key is trusted "
+                                 "in ~/.ssh/known_hosts (verify it with OpenSSH first).")
+
     # ── connection lifecycle ──────────────────────────────────────────────────
 
     def _toggle_connection(self) -> None:
@@ -727,7 +823,7 @@ class KindleTabletApp(tk.Tk):
             self._do_connect()
 
     def _do_connect(self) -> None:
-        if self._session is not None:
+        if self._session is not None or self._patch_busy:
             return
         self._cfg = self._collect_config()
         if not self._cfg.kindle.host:
@@ -741,6 +837,7 @@ class KindleTabletApp(tk.Tk):
         self._conn_btn.config_btn(text="Connecting…", bg=C_YELLOW, disabled=True)
         self._set_status("Connecting…", C_YELLOW, pulse=True)
         self._session = create_session(self._cfg, self._clear_screen_var.get())
+        self._refresh_patch_buttons()
         threading.Thread(target=self._connect_thread, args=(self._session,), daemon=True).start()
 
     def _connect_thread(self, session) -> None:
@@ -782,6 +879,7 @@ class KindleTabletApp(tk.Tk):
             self._cleanup_incomplete = True
             return
         self._session = None
+        self._refresh_patch_buttons()
         if self._closing:
             self._finish_close()
         elif error:
@@ -824,6 +922,9 @@ class KindleTabletApp(tk.Tk):
     # ── close ─────────────────────────────────────────────────────────────────
 
     def _on_close(self) -> None:
+        if self._patch_busy:
+            messagebox.showinfo("Rotation patch", "A patch operation is in progress. Please retry after it finishes.")
+            return
         if self._cleanup_incomplete:
             if messagebox.askyesno("Quit?", "Cleanup is incomplete. Quit anyway?"):
                 self._finish_close()

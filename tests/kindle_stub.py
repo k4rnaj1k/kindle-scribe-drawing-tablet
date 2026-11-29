@@ -24,9 +24,21 @@ CAPS = {"00": (0, 15725), "01": (0, 20966), "18": (0, 4095),
         "1a": (-90, 90), "1b": (-90, 90)}
 DEVICES = b"event0:gpio-keys\nevent1:touchscreen\nevent2:Wacom Digitizer\n"
 EOF = object()
-ROTATION_COMMAND = 'touch /tmp/tablet-rotation && tail -f /tmp/tablet-rotation'
+ROTATION_COMMAND = 'touch /tmp/tablet-rotation && tail -n 1 -f /tmp/tablet-rotation'
 SHORTCUT_COMMAND = '> /tmp/tablet-shortcut && tail -f /tmp/tablet-shortcut'
-MONITOR_COMMANDS = {ROTATION_COMMAND: 'rotation', SHORTCUT_COMMAND: 'shortcut'}
+KOREADER_COMMAND = (
+    'while [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ]; do '
+    'angle=$(cat /tmp/koreader-rotation 2>/dev/null) || angle=; '
+    "printf '%s\\n' \"$angle\" || exit; sleep 1; done"
+)
+ROTATION_PROBE = (
+    'if [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ] && '
+    '[ -f /tmp/koreader-rotation ] && ! pidof tablet-ui >/dev/null 2>&1; then '
+    "printf 'koreader:'; cat /tmp/koreader-rotation 2>/dev/null; "
+    'else cat /tmp/tablet-rotation 2>/dev/null | tail -n1; fi'
+)
+MONITOR_COMMANDS = {ROTATION_COMMAND: 'rotation', KOREADER_COMMAND: 'rotation',
+                    SHORTCUT_COMMAND: 'shortcut'}
 
 
 @dataclass(frozen=True)
@@ -129,7 +141,7 @@ def route_command(command):
             and command.endswith('done')):
         payload = ''.join(f'{axis}:{lo}:{hi}\n' for axis, (lo, hi) in CAPS.items())
         return False, payload.encode(), 0
-    if command == "cat /tmp/tablet-rotation 2>/dev/null | tail -n1":
+    if command in (ROTATION_PROBE, "cat /tmp/tablet-rotation 2>/dev/null | tail -n1"):
         return False, b'', 0
     if command in MONITOR_COMMANDS:
         return True, b'', 0
@@ -146,8 +158,9 @@ class KindleStub:
     A scenario producer waits for subscription then sends bytes explicitly.
     Bind only to loopback, use an ephemeral host key, and never open a shell.
     """
-    def __init__(self, port=0):
+    def __init__(self, port=0, *, koreader_angle=None):
         self.port = port
+        self.koreader_angle = koreader_angle
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._lock = threading.Lock()
@@ -263,6 +276,8 @@ class KindleStub:
         with self._lock:
             self._commands.append(command)
         stream, response, status = route_command(command)
+        if command == ROTATION_PROBE and self.koreader_angle is not None:
+            response = f'koreader:{self.koreader_angle}\n'.encode()
         outbox = None
         monitor = MONITOR_COMMANDS.get(" ".join(command.split()))
         try:

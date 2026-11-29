@@ -60,11 +60,11 @@ class Calibration:
         if not (math.isfinite(screen_width) and math.isfinite(screen_height)
                 and screen_width > 0 and screen_height > 0):
             raise ValueError("Screen dimensions must be positive and finite")
-        if rotation not in (0, 90):
+        if rotation not in (0, 90, 180, 270):
             raise ValueError("Unsupported rotation")
         width = capabilities.x[1] - capabilities.x[0]
         height = capabilities.y[1] - capabilities.y[0]
-        if rotation == 90:
+        if rotation in (90, 270):
             width, height = height, width
         rx, ry, rw, rh = tablet.screen_region
         region_w, region_h = rw * screen_width, rh * screen_height
@@ -80,6 +80,10 @@ class Calibration:
         x, y = _clamp(x, xlo, xhi) - xlo, _clamp(y, ylo, yhi) - ylo
         if self.rotation == 90:
             x, y = y, (xhi - xlo) - x
+        elif self.rotation == 180:
+            x, y = (xhi - xlo) - x, (yhi - ylo) - y
+        elif self.rotation == 270:
+            x, y = (yhi - ylo) - y, x
         return self.offset_x + x * self.scale, self.offset_y + y * self.scale
 
     def map_pressure(self, raw, touching=False):
@@ -97,4 +101,10 @@ class Calibration:
             return 0.0, 0.0
         x, y = self.map_tilt(x, "x"), self.map_tilt(y, "y")
         # Same linear transform as the position mapping; no translation for vectors.
-        return (y, -x) if self.rotation == 90 else (x, y)
+        if self.rotation == 90:
+            return y, -x
+        if self.rotation == 180:
+            return -x, -y
+        if self.rotation == 270:
+            return -y, x
+        return x, y

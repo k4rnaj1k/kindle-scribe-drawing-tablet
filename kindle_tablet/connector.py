@@ -13,7 +13,7 @@ from typing import Callable
 
 import paramiko
 
-from .config import Config
+from .config import Config, KindleConfig
 from .calibration import DeviceCapabilities
 from .events import ControlCode, EventParser
 from .dispatch import DispatchQueue, same_idle_hover
@@ -41,6 +41,48 @@ done
 """
 
 
+# Select one orientation publisher per session. Native tablet-ui writes an
+# append-only log; KOReader publishes a replacement snapshot in its own file.
+NATIVE_ROTATION_READ = 'cat /tmp/tablet-rotation 2>/dev/null | tail -n1'
+ROTATION_PROBE = (
+    'if [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ] && '
+    '[ -f /tmp/koreader-rotation ] && ! pidof tablet-ui >/dev/null 2>&1; then '
+    "printf 'koreader:'; cat /tmp/koreader-rotation 2>/dev/null; "
+    f'else {NATIVE_ROTATION_READ}; fi'
+)
+NATIVE_ROTATION_MONITOR = 'touch /tmp/tablet-rotation && tail -n 1 -f /tmp/tablet-rotation'
+# Emit a snapshot (including duplicates) every second. This handles truncation
+# and replacement without tailing the wrong inode; heartbeat writes also let
+# a broken SSH output pipe terminate the remote loop even when angle is static.
+KOREADER_ROTATION_MONITOR = (
+    'while [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ]; do '
+    'angle=$(cat /tmp/koreader-rotation 2>/dev/null) || angle=; '
+    "printf '%s\\n' \"$angle\" || exit; sleep 1; done"
+)
+
+
+def ssh_connect_kwargs(kindle: KindleConfig) -> dict:
+    """Shared SSH authentication options for streaming and maintenance."""
+    connect_kwargs: dict = {
+        "hostname": kindle.host,
+        "port": kindle.port,
+        "username": kindle.username,
+        "timeout": 10,
+    }
+
+    if kindle.key_path:
+        connect_kwargs["key_filename"] = kindle.key_path
+    elif kindle.password:
+        connect_kwargs["password"] = kindle.password
+    else:
+        # Try default key locations
+        default_key = Path.home() / ".ssh" / "id_rsa"
+        if default_key.exists():
+            connect_kwargs["key_filename"] = str(default_key)
+
+    return connect_kwargs
+
+
 class KindleConnector:
     """Own the transport, cancellation signal and worker lifetimes.
 
@@ -51,8 +93,9 @@ class KindleConnector:
     """
 
     def __init__(self, config: Config, on_pen: Callable | None = None,
-                 on_control: Callable | None = None):
+                 on_control: Callable | None = None, *, native_rotation=False):
         self.config = config
+        self._native_rotation = native_rotation
         self.on_pen = on_pen
         self.on_control = on_control
         self._ssh: paramiko.SSHClient | None = None
@@ -138,22 +181,7 @@ class KindleConnector:
             raise RuntimeError("Stop the previous connection before connecting")
         ssh = paramiko.SSHClient()
 
-        connect_kwargs: dict = {
-            "hostname": self.config.kindle.host,
-            "port": self.config.kindle.port,
-            "username": self.config.kindle.username,
-            "timeout": 10,
-        }
-
-        if self.config.kindle.key_path:
-            connect_kwargs["key_filename"] = self.config.kindle.key_path
-        elif self.config.kindle.password:
-            connect_kwargs["password"] = self.config.kindle.password
-        else:
-            # Try default key locations
-            default_key = Path.home() / ".ssh" / "id_rsa"
-            if default_key.exists():
-                connect_kwargs["key_filename"] = str(default_key)
+        connect_kwargs = ssh_connect_kwargs(self.config.kindle)
 
         log.info("Connecting to Kindle at %s:%d...", self.config.kindle.host,
                  self.config.kindle.port)
@@ -280,13 +308,15 @@ class KindleConnector:
         """Stream events from the Kindle over SSH using raw cat."""
         pen_device = self.pen_device
 
+        # Queue the initial orientation before admitting any pen frames.
+        self._start_rotation_monitor()
+        if not self._running:
+            return
         t = threading.Thread(target=self._ssh_read_loop, args=(pen_device, "pen"),
                              daemon=True, name="pen-reader")
         t.start()
         self._threads.append(t)
 
-        # Monitor rotation changes from tablet-ui
-        self._start_rotation_monitor()
         # Monitor shortcut button presses from tablet-ui
         self._start_shortcut_monitor()
 
@@ -532,38 +562,63 @@ class KindleConnector:
             log.debug("backlog: depth=%d, peak=%d, oldest=%.1fms, max_wait=%.1fms",
                       depth, peak, oldest, max_wait)
 
+    @staticmethod
+    def _rotation_angle(raw, koreader):
+        try:
+            angle = int(raw)
+        except ValueError:
+            return None
+        if angle not in (0, 90, 180, 270):
+            return None
+        # KOReader's logical direction is opposite the native tablet-ui
+        # convention. Keep the calibration API and native protocol unchanged.
+        return (-angle) % 360 if koreader else angle
+
+    def _initial_rotation(self):
+        koreader = False
+        angle = None
+        try:
+            command = (NATIVE_ROTATION_READ if self._native_rotation or self.config.mode == "tcp"
+                       else ROTATION_PROBE)
+            stdin, stdout, stderr = self._ssh.exec_command(command, timeout=5)
+            try:
+                initial = stdout.read(128).decode().strip()
+            finally:
+                # A short-lived probe is owned by the caller, even on timeout.
+                channel = getattr(stdout, "channel", None)
+                if channel is not None:
+                    self._close_resource(channel)
+                for resource in (stdin, stdout, stderr):
+                    if resource is not None:
+                        self._close_resource(resource)
+            koreader = initial.startswith("koreader:")
+            if koreader:
+                initial = initial[len("koreader:"):]
+            angle = self._rotation_angle(initial, koreader)
+            if angle is not None and self._running:
+                self._publish_event(("control", ControlCode.CTRL_ROTATION, angle))
+        except Exception as exc:
+            if self._running:
+                log.debug("Initial rotation unavailable: %s", exc)
+        return koreader, angle
+
     def _start_rotation_monitor(self) -> None:
-        """Monitor /tmp/tablet-rotation for changes written by tablet-ui."""
-        t = threading.Thread(target=self._rotation_monitor_loop,
+        """Choose the publisher and enqueue its initial angle on the controller."""
+        initial = self._initial_rotation()
+        if not self._running:
+            return
+        t = threading.Thread(target=self._rotation_monitor_loop, args=(initial,),
                              daemon=True, name="rotation-monitor")
         t.start()
         self._threads.append(t)
 
-    def _rotation_monitor_loop(self) -> None:
-        """Poll /tmp/tablet-rotation via a single SSH channel for rotation changes."""
-        from .events import ControlCode
-
-        last_value = None
-        log.info("Starting rotation monitor (tailing /tmp/tablet-rotation)")
-
-        # Read current rotation before starting tail so we pick up any value
-        # that was written before we connected.
-        try:
-            _, stdout, _ = self._ssh.exec_command(
-                'cat /tmp/tablet-rotation 2>/dev/null | tail -n1'
-            )
-            initial = stdout.read().decode().strip()
-            if initial and self._running:
-                try:
-                    last_value = int(initial)
-                    if not self._publish_event(("control", ControlCode.CTRL_ROTATION, last_value)):
-                        return
-                except ValueError:
-                    pass
-        except Exception:
-            pass
-
-        cmd = 'touch /tmp/tablet-rotation && tail -f /tmp/tablet-rotation'
+    def _rotation_monitor_loop(self, initial=None) -> None:
+        """Read one publisher via a single SSH channel; dispatch valid changes."""
+        koreader, last_value = self._initial_rotation() if initial is None else initial
+        if not self._running:
+            return
+        cmd = KOREADER_ROTATION_MONITOR if koreader else NATIVE_ROTATION_MONITOR
+        log.info("Starting rotation monitor (%s)", "KOReader" if koreader else "tablet-ui")
         try:
             with self._worker_channel(cmd, "rotation") as channel:
                 if channel is None:
@@ -582,15 +637,12 @@ class KindleConnector:
                         line = line.strip()
                         if not line:
                             continue
-                        try:
-                            angle = int(line)
-                            if angle != last_value:
-                                last_value = angle
-                                log.info("Rotation file changed: %d", angle)
-                                if not self._publish_event(("control", ControlCode.CTRL_ROTATION, angle)):
-                                    return
-                        except ValueError:
-                            pass
+                        angle = self._rotation_angle(line, koreader)
+                        if angle is not None and angle != last_value:
+                            last_value = angle
+                            log.info("Rotation file changed: %d", angle)
+                            if not self._publish_event(("control", ControlCode.CTRL_ROTATION, angle)):
+                                return
         except Exception as e:
             if self._running:
                 log.error("Rotation monitor error: %s", e)
@@ -656,11 +708,13 @@ class KindleConnector:
         )
         time.sleep(1)  # Give the server a moment to start if it wasn't running
 
+        self._start_rotation_monitor()
+        if not self._running:
+            return
         t = threading.Thread(target=self._tcp_read_loop, daemon=True, name="tcp-reader")
         t.start()
         self._threads.append(t)
 
-        self._start_rotation_monitor()
         self._start_shortcut_monitor()
 
     def _tcp_read_loop(self) -> None:

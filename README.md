@@ -37,6 +37,35 @@ Or directly:
 python -m kindle_tablet.gui
 ```
 
+### KOReader rotation publisher
+
+With KOReader's SSH server running, enter its SSH connection settings in the
+GUI while disconnected. Click **Install rotation patch** or **Remove rotation
+patch** in the Connection section. Restart KOReader and start its SSH server
+again after either operation. Installation is idempotent and refuses to
+replace differing content at the patch path; removal requires confirmation.
+
+These buttons use a short-lived SSH connection and require the Kindle's
+verified host key in your OpenSSH `~/.ssh/known_hosts` file (connect with
+OpenSSH and verify the fingerprint first). They use the same credentials as
+the GUI's drawing connection. No shell installer or native Kindle binaries
+are required. The patch publishes the logical angle to
+`/tmp/koreader-rotation`. Connect in SSH mode with **Clear Kindle screen**
+unchecked to follow KOReader's current orientation automatically. All four
+angles are supported, with the KOReader angle reversed to match the native
+coordinate convention. Drawing remains aspect-ratio preserving and centered
+in the configured screen region. Initial orientation is read before pen
+streaming; subsequent changes are checked once per second on the same SSH
+connection. Lift the pen before rotating to avoid a discontinuous stroke.
+
+The orientation source is chosen when connecting. If the KOReader patch or
+its state file is absent, the original `/tmp/tablet-rotation` source is used.
+Native tablet-ui takes precedence when its process is detected, when clear
+screen is requested, or when TCP mode is selected. Reconnect after changing
+which publisher you use. A stale KOReader state file can persist until reboot
+or patch removal; if using another UI, prefer native tablet mode. Physical
+rotation direction should be verified on the device.
+
 ### macOS — build a `.app` bundle
 
 **Prerequisites:** Python 3.9+, Xcode command-line tools (`xcode-select --install`)

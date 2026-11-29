@@ -351,7 +351,7 @@ class HandlerEdges(unittest.TestCase):
         h, r = handler_for()
         before = h.map_coords(100, 200)
         with self.assertLogs('kindle_tablet', level='WARNING'):
-            h.on_control(ControlCode.CTRL_ROTATION, 270)
+            h.on_control(ControlCode.CTRL_ROTATION, 45)
         self.assertEqual(h.map_coords(100, 200), before)
         h.on_control(999, 1)
         self.assertEqual(names(r), [])

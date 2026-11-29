@@ -75,7 +75,7 @@ class ScriptedSSH:
     def open_session(self, timeout=None):
         return self.channel
 
-    def exec_command(self, command):
+    def exec_command(self, command, timeout=None):
         self.commands.append(command)
         result = self.responses.popleft() if self.responses else b''
         if isinstance(result, Exception):

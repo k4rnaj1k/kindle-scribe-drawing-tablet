@@ -121,7 +121,7 @@ class TabletHandler:
     def on_control(self, code: int, value: int) -> None:
         """Handle a control message (rotation change, shortcut, etc.) from tablet-ui."""
         if code == ControlCode.CTRL_ROTATION:
-            if value not in (0, 90):
+            if value not in (0, 90, 180, 270):
                 log.warning("Ignoring unsupported rotation: %s", value)
                 return
             self._rotation = value
@@ -212,7 +212,8 @@ def restore_kindle(connector: KindleConnector) -> bool:
 
 
 def create_session(cfg: Config, clear_screen=False) -> TabletSession:
-    return TabletSession(cfg, KindleConnector(cfg), create_input_backend, TabletHandler,
+    return TabletSession(cfg, KindleConnector(cfg, native_rotation=clear_screen),
+                         create_input_backend, TabletHandler,
                          setup_kindle_tablet_mode, restore_kindle, clear_screen)
 
 
