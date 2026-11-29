@@ -13,7 +13,7 @@ class TabletSession:
     """
 
     def __init__(self, config, connector, backend_factory, handler_factory,
-                 setup, restore, clear_screen=False):
+                 setup, restore, clear_screen=False, *, heartbeat=None, heartbeat_interval=5):
         self.config = config
         self.connector = connector
         self._backend_factory = backend_factory
@@ -21,6 +21,8 @@ class TabletSession:
         self._setup = setup
         self._restore = restore
         self._clear_screen = clear_screen
+        self._heartbeat = heartbeat
+        self._heartbeat_interval = heartbeat_interval
         self._stop_requested = threading.Event()
         self._failures = queue.Queue()
         self._owner = None
@@ -73,7 +75,14 @@ class TabletSession:
 
     def wait(self):
         self._check_owner()
-        self._stop_requested.wait()
+        if self._heartbeat is None:
+            self._stop_requested.wait()
+            return
+        while not self._stop_requested.wait(self._heartbeat_interval):
+            try:
+                self._heartbeat()
+            except Exception as exc:
+                self._failed(f"Tablet screen heartbeat failed: {exc}")
 
     def failures(self):
         """Controller collects worker reports, including final-release errors."""
@@ -98,7 +107,7 @@ class TabletSession:
                     if self._restore_pending:
                         self._restore_pending = False
                         if self._restore(self.connector) is False:
-                            self._failures.put("Kindle UI restoration could not be requested")
+                            self._failures.put("Kindle UI restoration could not be confirmed")
                 finally:
                     self.connector.stop()
                     self._connected = False

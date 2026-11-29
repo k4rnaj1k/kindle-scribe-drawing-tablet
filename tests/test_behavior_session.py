@@ -96,7 +96,7 @@ class SessionOwnershipTests(unittest.TestCase):
         session.start()
         session.close()
         self.assertTrue(session.closed)
-        self.assertEqual(session.failures(), ['Kindle UI restoration could not be requested'])
+        self.assertEqual(session.failures(), ['Kindle UI restoration could not be confirmed'])
 
     def test_join_failure_does_not_release_ownership_or_allow_reuse(self):
         session, c, _, _, _, restore = self.make_session()

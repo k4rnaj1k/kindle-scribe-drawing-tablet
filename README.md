@@ -60,11 +60,43 @@ connection. Lift the pen before rotating to avoid a discontinuous stroke.
 
 The orientation source is chosen when connecting. If the KOReader patch or
 its state file is absent, the original `/tmp/tablet-rotation` source is used.
-Native tablet-ui takes precedence when its process is detected, when clear
-screen is requested, or when TCP mode is selected. Reconnect after changing
+Native tablet-ui takes precedence when its process is detected, when legacy
+clear-screen mode is requested, or when TCP mode is selected. The KOReader
+screen patch described below keeps KOReader rotation available during drawing. Reconnect after changing
 which publisher you use. A stale KOReader state file can persist until reboot
 or patch removal; if using another UI, prefer native tablet mode. Physical
 rotation direction should be verified on the device.
+
+### KOReader blank drawing screen
+
+Install **Install screen patch** (or use **Remove screen patch**) in the same
+Connection section, independently of the rotation publisher. Restart KOReader
+and its SSH server after installing or removing either patch. With the screen
+patch installed, connect in SSH mode with **Clear Kindle screen on connect**
+checked (the checkbox still selects the KOReader overlay when available). The native KUAL tablet extension, if deployed, still takes precedence.
+Without the screen patch, the original firmware-based fallback remains.
+
+The screen patch (`2-tablet-screen.lua`) displays a full-screen modal within
+KOReader. It consumes local gestures and ordinary key events, but does not
+exclusively grab the Linux digitizer. The desktop still streams its raw events.
+No Amazon framework or Pillow services are stopped or restarted on this path.
+If the rotation publisher is also installed, the desktop follows its live angle.
+Lift the pen before rotating to avoid a discontinuous stroke.
+
+Disconnect removes the session's screen request and waits for KOReader to
+acknowledge closing the modal. KOReader schedules a full redraw of the prior
+interface. The desktop renews a 30-second lease every five seconds over SSH;
+each KOReader launch publishes a fresh random instance ID, and requests for
+previous instances are never accepted. Lease deadlines use device uptime,
+not the wall clock. If the connection is lost, the overlay expires when KOReader is next awake
+and processing its scheduled tasks. A failed acknowledgement ends the session
+rather than falling back to stopping Amazon services. This is a single-host
+session protocol, not a multi-client arbitration service. For manual recovery
+while SSH is accessible, remove `/tmp/koreader-tablet-screen-request`. The next
+heartbeat will fail and KOReader will close the overlay. Device suspension or
+an unresponsive KOReader may delay restoration. The native hardware behavior
+and E Ink redraw still require physical validation.
+
 
 ### macOS — build a `.app` bundle
 

@@ -12,6 +12,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 # Disable cyclic GC to avoid periodic pauses during pen streaming.
@@ -24,6 +25,7 @@ from .config import (Config, KindleConfig, TabletConfig, CONFIG_PATH,
 from .calibration import Calibration, DeviceCapabilities
 from .connector import KindleConnector
 from .session import TabletSession
+from .koreader_screen import ScreenLease, RENEW_SECONDS
 from .events import ControlCode, PenFrame, SHORTCUT_UNDO, SHORTCUT_REDO, \
     SHORTCUT_BRUSH_SMALLER, SHORTCUT_BRUSH_BIGGER, SHORTCUT_SAVE, SHORTCUT_SLASH
 
@@ -168,6 +170,8 @@ class TabletHandler:
 _TABLET_MODE_PROBE = """\
 if test -x /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh; then
     echo ok
+elif [ -f /mnt/us/koreader/patches/2-tablet-screen.lua ] && ! pidof tablet-ui >/dev/null 2>&1; then
+    echo koreader-screen
 elif [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ] &&
      [ -f /tmp/koreader-rotation ] && ! pidof tablet-ui >/dev/null 2>&1; then
     case "$(cat /tmp/koreader-rotation 2>/dev/null)" in
@@ -185,7 +189,7 @@ fi
 
 
 def setup_kindle_tablet_mode(connector: KindleConnector) -> bool:
-    """Set up the Kindle for tablet mode - stop framework, clear screen, show UI."""
+    """Select native tablet mode, KOReader overlay, or the legacy fallback."""
     try:
         ssh = connector._ssh
         if ssh:
@@ -197,6 +201,12 @@ def setup_kindle_tablet_mode(connector: KindleConnector) -> bool:
                     "/mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh start &"
                 )
                 log.info("Started tablet mode via KUAL extension script.")
+            elif result == "koreader-screen":
+                # Record the lease before requesting it, including partial setup.
+                connector._screen_lease = ScreenLease()
+                connector._screen_lease.start(ssh)
+                connector._native_rotation = False
+                log.info("KOReader blank screen acknowledged.")
             else:
                 # Manual fallback: stop framework and clear screen
                 if result.startswith("rotation:"):
@@ -206,7 +216,6 @@ def setup_kindle_tablet_mode(connector: KindleConnector) -> bool:
                 ssh.exec_command(
                     "lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>/dev/null"
                 )
-                import time
                 time.sleep(1)
                 ssh.exec_command("eips -c")
                 ssh.exec_command('eips 5 20 "Tablet mode active"')
@@ -218,17 +227,54 @@ def setup_kindle_tablet_mode(connector: KindleConnector) -> bool:
     return False
 
 
+# Keep the original recovery commands, but don't invoke a missing extension.
+# A running framework is also a successful restart (e.g. native stop did it).
+# Attempt each recovery step even if the preceding step failed.
+_RESTORE_COMMAND = """\
+result=0
+if [ -x /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh ]; then
+    /mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh stop || result=1
+fi
+start lab126_gui || status lab126_gui | grep -q 'start/running' || result=2
+lipc-set-prop com.lab126.pillow disableEnablePillow enable || result=3
+exit "$result"
+"""
+_RESTORE_TIMEOUT = 15.0
+
+
 def restore_kindle(connector: KindleConnector) -> bool:
-    """Restore the Kindle UI after tablet mode."""
+    """Wait for remote recovery before the session owner closes SSH."""
     try:
         ssh = connector._ssh
         if ssh:
-            ssh.exec_command(
-                "/mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh stop 2>/dev/null; "
-                "start lab126_gui 2>/dev/null; "
-                "lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null"
+            if connector._screen_lease is not None:
+                connector._screen_lease.stop(ssh)
+                log.info("KOReader blank screen closed.")
+                return True
+            # Redirect output: a native helper may inherit its parent's file
+            # descriptors, and recovery must not block on reading stream EOF.
+            _, stdout, _ = ssh.exec_command(
+                "{\n" + _RESTORE_COMMAND + "} >/dev/null 2>&1",
+                timeout=_RESTORE_TIMEOUT,
             )
-            log.info("Kindle UI restoration requested.")
+            channel = stdout.channel
+            try:
+                deadline = time.monotonic() + _RESTORE_TIMEOUT
+                while not channel.exit_status_ready():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Kindle UI restoration did not finish")
+                    time.sleep(min(0.05, remaining))
+                status = channel.recv_exit_status()
+                if status != 0:
+                    step = {1: "native tablet stop", 2: "framework restart",
+                            3: "Pillow re-enable"}.get(status, "unknown or missing exit status")
+                    log.warning("Kindle UI restoration failed: %s (remote exit %s)",
+                                step, status)
+                    return False
+            finally:
+                channel.close()
+            log.info("Kindle UI restoration command completed.")
             return True
     except Exception as e:
         log.warning("Could not restore Kindle UI: %s", e)
@@ -236,9 +282,16 @@ def restore_kindle(connector: KindleConnector) -> bool:
 
 
 def create_session(cfg: Config, clear_screen=False) -> TabletSession:
-    return TabletSession(cfg, KindleConnector(cfg, native_rotation=clear_screen),
-                         create_input_backend, TabletHandler,
-                         setup_kindle_tablet_mode, restore_kindle, clear_screen)
+    connector = KindleConnector(cfg, native_rotation=clear_screen)
+
+    def renew_screen():
+        if connector._screen_lease is not None:
+            connector._screen_lease.renew(connector._ssh)
+
+    return TabletSession(cfg, connector, create_input_backend, TabletHandler,
+                         setup_kindle_tablet_mode, restore_kindle, clear_screen,
+                         heartbeat=renew_screen if clear_screen else None,
+                         heartbeat_interval=RENEW_SECONDS)
 
 
 def main() -> None:

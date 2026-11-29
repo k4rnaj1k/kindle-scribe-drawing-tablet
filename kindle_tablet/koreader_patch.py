@@ -68,6 +68,11 @@ echo "Rotation patch removed (if present)."
 
 
 def change_rotation_patch(kindle: KindleConfig, install: bool) -> str:
+    return _change_patch(kindle, install, _INSTALL, _REMOVE, "Rotation")
+
+
+def _change_patch(kindle: KindleConfig, install: bool, install_command: str,
+                  remove_command: str, label: str) -> str:
     """One short-lived SSH command; never start or stop a drawing session.
 
     Like the standalone OpenSSH installer, require a known, trusted host key.
@@ -88,7 +93,7 @@ def change_rotation_patch(kindle: KindleConfig, install: bool) -> str:
         with transport.open_session(timeout=10) as channel:
             channel.settimeout(10)
             channel.set_combine_stderr(True)
-            channel.exec_command(_INSTALL if install else _REMOVE)
+            channel.exec_command(install_command if install else remove_command)
             # The fixed commands have tiny output. Drain it before collecting
             # exit status, so stderr and SSH flow control cannot deadlock us.
             with channel.makefile("rb") as output:
@@ -96,6 +101,6 @@ def change_rotation_patch(kindle: KindleConfig, install: bool) -> str:
             status = channel.recv_exit_status()
             if status != 0:
                 raise RuntimeError(message or f"Remote command failed (exit {status}).")
-            return message or ("Rotation patch installed." if install else "Rotation patch removed.")
+            return message or f"{label} patch {'installed' if install else 'removed'}."
     finally:
         client.close()

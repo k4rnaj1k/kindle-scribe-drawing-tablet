@@ -96,6 +96,7 @@ class KindleConnector:
                  on_control: Callable | None = None, *, native_rotation=False):
         self.config = config
         self._native_rotation = native_rotation
+        self._screen_lease = None  # controller-owned optional KOReader overlay
         self.on_pen = on_pen
         self.on_control = on_control
         self._ssh: paramiko.SSHClient | None = None
